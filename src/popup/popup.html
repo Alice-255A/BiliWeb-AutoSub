@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>BiliWeb AutoSub</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="popup-root">
+      <header class="popup-header">
+        <div class="brand">
+          <span class="brand-badge">CC</span>
+          <div>
+            <h1>BiliWeb AutoSub</h1>
+            <p class="subtitle">纯本地语音识别 · 离线自动翻译</p>
+          </div>
+        </div>
+        <span id="backendBadge" class="pill pill-muted">本地引擎</span>
+      </header>
+
+      <section class="status-card" id="statusCard">
+        <div class="status-top">
+          <span id="videoTitle" class="video-title">正在检测当前标签页...</span>
+          <span id="phaseBadge" class="pill pill-idle">待机</span>
+        </div>
+        <div id="statusMeta" class="status-meta"></div>
+        <div id="progressWrap" class="progress-wrap hidden">
+          <div class="progress-bar">
+            <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <span id="progressText" class="progress-text">0%</span>
+        </div>
+      </section>
+
+      <section class="controls-card">
+        <label class="row toggle-row">
+          <span>
+            <strong>开启本地 AI 字幕</strong>
+            <small>自动复用 B 站原生字幕按钮</small>
+          </span>
+          <input type="checkbox" id="toggleEnabled" class="switch" />
+        </label>
+
+        <label class="row toggle-row">
+          <span>
+            <strong>自动翻译</strong>
+            <small>检测为非默认语种时自动本地翻译</small>
+          </span>
+          <input type="checkbox" id="toggleTranslation" class="switch" />
+        </label>
+
+        <div class="row field-row">
+          <label for="selectTargetLang">目标语言</label>
+          <select id="selectTargetLang"></select>
+        </div>
+
+        <div class="row field-row">
+          <span>显示模式</span>
+          <div class="segmented" id="displayModeGroup">
+            <button type="button" data-mode="bilingual">双语</button>
+            <button type="button" data-mode="translated">仅译文</button>
+            <button type="button" data-mode="original">仅原文</button>
+          </div>
+        </div>
+
+        <div class="row field-row">
+          <label for="selectModel">本地 Whisper 模型</label>
+          <select id="selectModel"></select>
+        </div>
+      </section>
+
+      <footer class="popup-footer">
+        <button type="button" id="btnExportSrt" class="btn btn-secondary" disabled>
+          导出 SRT
+        </button>
+        <button type="button" id="btnOpenOptions" class="btn btn-primary">
+          模型与高级设置
+        </button>
+      </footer>
+    </div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

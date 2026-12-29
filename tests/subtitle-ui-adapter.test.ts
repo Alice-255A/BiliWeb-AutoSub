@@ -1,0 +1,682 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  BilibiliObserver,
+  extractBilibiliVideoKey,
+  type BilibiliPlayerRefs,
+} from '../src/content/bilibili-observer';
+import {
+  SubtitleUIAdapter,
+  type SubtitleUICallbacks,
+} from '../src/content/subtitle-ui-adapter';
+import { SubtitleOverlay } from '../src/content/subtitle-overlay';
+import { DEFAULT_SETTINGS, mergeSettings } from '../src/shared/settings';
+import {
+  ASR_MODEL_CATALOG,
+  type EngineStatus,
+  type ExtensionSettings,
+  type SubtitleCue,
+} from '../src/shared/types';
+import { SUPPORTED_LANGUAGES } from '../src/shared/languages';
+
+function createCallbacks(): SubtitleUICallbacks {
+  return {
+    onToggleEnabled: vi.fn(),
+    onToggleTranslation: vi.fn(),
+    onSelectTargetLanguage: vi.fn(),
+    onSelectDisplayMode: vi.fn(),
+    onSelectSourceLanguage: vi.fn(),
+    onSelectModel: vi.fn(),
+    onRequestTranslationPackDownload: vi.fn(),
+    onExportSrt: vi.fn(),
+    onOpenOptions: vi.fn(),
+    onNativeSubtitleActivated: vi.fn(),
+  };
+}
+
+interface MockPlayerDom {
+  container: HTMLElement;
+  videoArea: HTMLElement;
+  controlBarRight: HTMLElement;
+  nativeSubtitleBtn: HTMLElement | null;
+  video: HTMLVideoElement;
+  refs: BilibiliPlayerRefs;
+}
+
+function buildMockBilibiliPlayer(options: {
+  nativeMode: 'visible' | 'hidden-attr' | 'hidden-class' | 'hidden-style' | 'absent';
+  withNativeTracks?: boolean;
+  nativeTrackInitiallyActive?: boolean;
+  videoKey?: string;
+}): MockPlayerDom {
+  document.body.innerHTML = '';
+
+  const container = document.createElement('div');
+  container.className = 'bpx-player-container';
+
+  const videoArea = document.createElement('div');
+  videoArea.className = 'bpx-player-video-area';
+  const video = document.createElement('video');
+  videoArea.appendChild(video);
+
+  const controlBarRight = document.createElement('div');
+  controlBarRight.className = 'bpx-player-control-bottom-right';
+
+  const qualityBtn = document.createElement('div');
+  qualityBtn.className = 'bpx-player-ctrl-btn bpx-player-ctrl-quality';
+  controlBarRight.appendChild(qualityBtn);
+
+  let nativeSubtitleBtn: HTMLElement | null = null;
+  if (options.nativeMode !== 'absent') {
+    nativeSubtitleBtn = document.createElement('div');
+    nativeSubtitleBtn.className = 'bpx-player-ctrl-btn bpx-player-ctrl-subtitle';
+
+    if (options.nativeMode === 'hidden-attr') {
+      nativeSubtitleBtn.setAttribute('hidden', '');
+    } else if (options.nativeMode === 'hidden-class') {
+      nativeSubtitleBtn.classList.add('bpx-state-hidden');
+    } else if (options.nativeMode === 'hidden-style') {
+      nativeSubtitleBtn.style.display = 'none';
+    }
+
+    const icon = document.createElement('div');
+    icon.className = 'bpx-player-ctrl-btn-icon';
+    nativeSubtitleBtn.appendChild(icon);
+
+    const menu = document.createElement('div');
+    menu.className = 'bpx-player-ctrl-subtitle-menu';
+    const menuContent = document.createElement('div');
+    menuContent.className = 'bpx-player-ctrl-subtitle-menu-content';
+
+    if (options.withNativeTracks) {
+      const zhItem = document.createElement('div');
+      zhItem.className = 'bpx-player-ctrl-subtitle-language-item';
+      if (options.nativeTrackInitiallyActive) {
+        zhItem.classList.add('bpx-state-active');
+      }
+      zhItem.dataset.lan = 'zh-CN';
+      zhItem.textContent = '中文（自动生成）';
+
+      const enItem = document.createElement('div');
+      enItem.className = 'bpx-player-ctrl-subtitle-language-item';
+      enItem.dataset.lan = 'en-US';
+      enItem.textContent = 'English';
+
+      const closeSwitch = document.createElement('div');
+      closeSwitch.className =
+        'bpx-player-ctrl-subtitle-language-item bpx-player-ctrl-subtitle-close-switch';
+      closeSwitch.dataset.lan = 'off';
+      closeSwitch.textContent = '关闭字幕';
+
+      menuContent.appendChild(zhItem);
+      menuContent.appendChild(enItem);
+      menuContent.appendChild(closeSwitch);
+    }
+
+    menu.appendChild(menuContent);
+    nativeSubtitleBtn.appendChild(menu);
+    controlBarRight.appendChild(nativeSubtitleBtn);
+  }
+
+  const volumeBtn = document.createElement('div');
+  volumeBtn.className = 'bpx-player-ctrl-btn bpx-player-ctrl-volume';
+  const fullBtn = document.createElement('div');
+  fullBtn.className = 'bpx-player-ctrl-btn bpx-player-ctrl-full';
+  controlBarRight.appendChild(volumeBtn);
+  controlBarRight.appendChild(fullBtn);
+
+  container.appendChild(videoArea);
+  container.appendChild(controlBarRight);
+  document.body.appendChild(container);
+
+  const refs: BilibiliPlayerRefs = {
+    container,
+    videoArea,
+    controlBarRight,
+    nativeSubtitleBtn,
+    video,
+    videoKey: options.videoKey ?? 'video:BV1xx411c7mD:p1',
+    hasNativeSubtitle: Boolean(options.withNativeTracks && nativeSubtitleBtn),
+  };
+
+  return {
+    container,
+    videoArea,
+    controlBarRight,
+    nativeSubtitleBtn,
+    video,
+    refs,
+  };
+}
+
+describe('extractBilibiliVideoKey & BilibiliObserver', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+    vi.useRealTimers();
+  });
+
+  it('extracts canonical video keys across video, bangumi, list, cheese, and fallback URLs', () => {
+    expect(
+      extractBilibiliVideoKey('https://www.bilibili.com/video/BV1xx411c7mD/?spm_id_from=333')
+    ).toBe('video:BV1xx411c7mD:p1');
+    expect(
+      extractBilibiliVideoKey('https://www.bilibili.com/video/BV1xx411c7mD?p=3&t=42')
+    ).toBe('video:BV1xx411c7mD:p3');
+    expect(
+      extractBilibiliVideoKey('https://www.bilibili.com/bangumi/play/ep123456?from=search')
+    ).toBe('bangumi:ep123456');
+    expect(
+      extractBilibiliVideoKey('https://www.bilibili.com/bangumi/play/ss98765')
+    ).toBe('bangumi:ss98765');
+    expect(
+      extractBilibiliVideoKey('https://www.bilibili.com/list/watchlater?bvid=BV1abc123&p=2')
+    ).toBe('list:BV1abc123:p2');
+    expect(
+      extractBilibiliVideoKey('https://www.bilibili.com/cheese/play/ep777')
+    ).toBe('cheese:ep777');
+    expect(
+      extractBilibiliVideoKey('https://www.bilibili.com/festival/2026?id=99')
+    ).toBe('/festival/2026?id=99');
+  });
+
+  it('detects player refs, hasNativeSubtitle (excluding close switches), and SPA navigation', () => {
+    vi.useFakeTimers();
+    let currentUrl = 'https://www.bilibili.com/video/BV1first?p=1';
+
+    buildMockBilibiliPlayer({
+      nativeMode: 'visible',
+      withNativeTracks: true,
+    });
+
+    const onPlayerUpdate = vi.fn();
+    const onVideoChanged = vi.fn();
+
+    const observer = new BilibiliObserver(
+      { onPlayerUpdate, onVideoChanged },
+      { pollIntervalMs: 100, debounceMs: 20, getHref: () => currentUrl }
+    );
+    observer.start();
+
+    expect(onPlayerUpdate).toHaveBeenCalledTimes(1);
+    const firstRefs = onPlayerUpdate.mock.calls[0][0] as BilibiliPlayerRefs;
+    expect(firstRefs.videoKey).toBe('video:BV1first:p1');
+    expect(firstRefs.hasNativeSubtitle).toBe(true);
+    expect(firstRefs.nativeSubtitleBtn).not.toBeNull();
+
+    // Simulate SPA history.pushState change
+    currentUrl = 'https://www.bilibili.com/video/BV1second?p=2';
+    vi.advanceTimersByTime(150);
+
+    expect(onVideoChanged).toHaveBeenCalledTimes(1);
+    expect(onVideoChanged.mock.calls[0][0]).toBe('video:BV1second:p2');
+
+    // Verify a button containing ONLY [data-lan="off"] does not count as hasNativeSubtitle
+    document
+      .querySelectorAll('.bpx-player-ctrl-subtitle-language-item:not([data-lan="off"])')
+      .forEach((el) => el.remove());
+    const rescanned = observer.scanNow();
+    expect(rescanned?.hasNativeSubtitle).toBe(false);
+
+    observer.destroy();
+  });
+});
+
+describe('SubtitleUIAdapter', () => {
+  let adapter: SubtitleUIAdapter;
+  let callbacks: SubtitleUICallbacks;
+  let baseSettings: ExtensionSettings;
+  let idleStatus: EngineStatus;
+
+  beforeEach(() => {
+    document.body.innerHTML = '';
+    callbacks = createCallbacks();
+    adapter = new SubtitleUIAdapter(callbacks);
+    baseSettings = mergeSettings(DEFAULT_SETTINGS);
+    idleStatus = { phase: 'idle' };
+  });
+
+  afterEach(() => {
+    adapter.destroy();
+    document.body.innerHTML = '';
+  });
+
+  it('Scenario A: mounts inside visible native subtitle menu without breaking native items or listeners', () => {
+    const dom = buildMockBilibiliPlayer({
+      nativeMode: 'visible',
+      withNativeTracks: true,
+    });
+
+    const nativeTrackClickSpy = vi.fn();
+    const zhTrack = dom.nativeSubtitleBtn!.querySelector<HTMLElement>(
+      '[data-lan="zh-CN"]'
+    )!;
+    zhTrack.addEventListener('click', nativeTrackClickSpy);
+
+    adapter.mount(dom.refs, baseSettings, idleStatus, 'zh-CN');
+
+    // Should NOT create a synthetic button
+    expect(document.querySelector('.bili-autosub-synthetic')).toBeNull();
+
+    // Panel appended inside native menu content alongside preserved native items
+    const menuContent = dom.nativeSubtitleBtn!.querySelector(
+      '.bpx-player-ctrl-subtitle-menu-content'
+    )!;
+    expect(menuContent.querySelectorAll('.bpx-player-ctrl-subtitle-language-item')).toHaveLength(3);
+    const panel = menuContent.querySelector('.bili-autosub-panel');
+    expect(panel).not.toBeNull();
+    expect(panel?.classList.contains('bili-autosub-has-divider')).toBe(true);
+
+    // Clicking native track still fires Bilibili's listener intact
+    zhTrack.click();
+    expect(nativeTrackClickSpy).toHaveBeenCalledTimes(1);
+    expect(callbacks.onNativeSubtitleActivated).toHaveBeenCalledTimes(1);
+  });
+
+  it('Scenario B: forces hidden native button visible (.bili-autosub-force-visible) for hidden attr, class, and display:none', () => {
+    for (const mode of ['hidden-attr', 'hidden-class', 'hidden-style'] as const) {
+      const localAdapter = new SubtitleUIAdapter(createCallbacks());
+      const dom = buildMockBilibiliPlayer({
+        nativeMode: mode,
+        withNativeTracks: false,
+      });
+
+      localAdapter.mount(dom.refs, baseSettings, idleStatus, 'zh-CN');
+
+      expect(dom.nativeSubtitleBtn!.classList.contains('bili-autosub-force-visible')).toBe(
+        true
+      );
+      expect(dom.nativeSubtitleBtn!.querySelector('.bili-autosub-panel')).not.toBeNull();
+      expect(document.querySelector('.bili-autosub-synthetic')).toBeNull();
+
+      localAdapter.destroy();
+      expect(dom.nativeSubtitleBtn!.classList.contains('bili-autosub-force-visible')).toBe(
+        false
+      );
+    }
+  });
+
+  it('Scenario C: creates synthetic button when native absent, then seamlessly migrates to real native button', () => {
+    const domNoNative = buildMockBilibiliPlayer({
+      nativeMode: 'absent',
+      withNativeTracks: false,
+    });
+
+    adapter.mount(domNoNative.refs, baseSettings, idleStatus, 'zh-CN');
+
+    const syntheticBtn = domNoNative.controlBarRight.querySelector<HTMLElement>(
+      '.bili-autosub-synthetic'
+    );
+    expect(syntheticBtn).not.toBeNull();
+    expect(syntheticBtn?.classList.contains('bpx-player-ctrl-subtitle')).toBe(true);
+    expect(syntheticBtn?.querySelector('.bili-autosub-panel')).not.toBeNull();
+
+    // Inserted before volume button (standard subtitle slot)
+    const volumeBtn = domNoNative.controlBarRight.querySelector(
+      '.bpx-player-ctrl-volume'
+    );
+    expect(syntheticBtn?.nextElementSibling).toBe(volumeBtn);
+
+    // Now simulate SPA navigation to a video that has a real native subtitle button
+    const realNativeBtn = document.createElement('div');
+    realNativeBtn.className = 'bpx-player-ctrl-btn bpx-player-ctrl-subtitle';
+    realNativeBtn.innerHTML = `
+      <div class="bpx-player-ctrl-subtitle-menu">
+        <div class="bpx-player-ctrl-subtitle-menu-content">
+          <div class="bpx-player-ctrl-subtitle-language-item" data-lan="ja">日本語</div>
+          <div class="bpx-player-ctrl-subtitle-language-item bpx-player-ctrl-subtitle-close-switch" data-lan="off">关闭</div>
+        </div>
+      </div>
+    `;
+    domNoNative.controlBarRight.insertBefore(realNativeBtn, volumeBtn);
+
+    const migratedRefs: BilibiliPlayerRefs = {
+      ...domNoNative.refs,
+      nativeSubtitleBtn: realNativeBtn,
+      hasNativeSubtitle: true,
+      videoKey: 'video:BV1new:p1',
+    };
+
+    adapter.mount(migratedRefs, baseSettings, idleStatus, 'zh-CN');
+
+    // Synthetic button is gone and panel migrated into the real native menu
+    expect(document.querySelector('.bili-autosub-synthetic')).toBeNull();
+    expect(realNativeBtn.querySelector('.bili-autosub-panel')).not.toBeNull();
+    expect(
+      realNativeBtn.querySelectorAll('.bpx-player-ctrl-subtitle-language-item')
+    ).toHaveLength(2);
+  });
+
+  it('enforces mutual exclusion on native track click, MutationObserver, and deactivateNativeSubtitleIfActive()', async () => {
+    const dom = buildMockBilibiliPlayer({
+      nativeMode: 'visible',
+      withNativeTracks: true,
+      nativeTrackInitiallyActive: false,
+    });
+
+    const zhItem = dom.nativeSubtitleBtn!.querySelector<HTMLElement>(
+      '[data-lan="zh-CN"]'
+    )!;
+    const enItem = dom.nativeSubtitleBtn!.querySelector<HTMLElement>(
+      '[data-lan="en-US"]'
+    )!;
+    const closeSwitch = dom.nativeSubtitleBtn!.querySelector<HTMLElement>(
+      '[data-lan="off"]'
+    )!;
+
+    // Simulate Bilibili's native JS behavior on clicks
+    zhItem.addEventListener('click', () => {
+      enItem.classList.remove('bpx-state-active');
+      zhItem.classList.add('bpx-state-active');
+    });
+    const closeClickSpy = vi.fn(() => {
+      zhItem.classList.remove('bpx-state-active');
+      enItem.classList.remove('bpx-state-active');
+      closeSwitch.classList.add('bpx-state-active');
+    });
+    closeSwitch.addEventListener('click', closeClickSpy);
+
+    adapter.mount(dom.refs, baseSettings, idleStatus, 'zh-CN');
+
+    // Initially inactive -> deactivateNativeSubtitleIfActive returns false and does not click close
+    expect(adapter.isNativeSubtitleActive()).toBe(false);
+    expect(adapter.deactivateNativeSubtitleIfActive()).toBe(false);
+    expect(closeClickSpy).not.toHaveBeenCalled();
+
+    // User clicks native zh-CN track -> onNativeSubtitleActivated fires ONCE (no double-fire from MO)
+    zhItem.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(adapter.isNativeSubtitleActive()).toBe(true);
+    expect(callbacks.onNativeSubtitleActivated).toHaveBeenCalledTimes(1);
+
+    // deactivateNativeSubtitleIfActive() clicks close switch and returns true
+    expect(adapter.deactivateNativeSubtitleIfActive()).toBe(true);
+    expect(closeClickSpy).toHaveBeenCalledTimes(1);
+    expect(adapter.isNativeSubtitleActive()).toBe(false);
+    // Close switch having .bpx-state-active must NOT count as active native subtitle
+    expect(closeSwitch.classList.contains('bpx-state-active')).toBe(true);
+    expect(adapter.isNativeSubtitleActive()).toBe(false);
+
+    // Clicking close switch must NOT trigger onNativeSubtitleActivated
+    closeSwitch.click();
+    await Promise.resolve();
+    expect(callbacks.onNativeSubtitleActivated).toHaveBeenCalledTimes(1);
+
+    // Programmatic native activation (via class mutation) also notifies onNativeSubtitleActivated
+    enItem.classList.add('bpx-state-active');
+    await Promise.resolve();
+    expect(adapter.isNativeSubtitleActive()).toBe(true);
+    expect(callbacks.onNativeSubtitleActivated).toHaveBeenCalledTimes(2);
+  });
+
+  it('handles switches, target language auto/manual, translation OFF, display mode, pack download, and stopPropagation', () => {
+    const dom = buildMockBilibiliPlayer({
+      nativeMode: 'visible',
+      withNativeTracks: true,
+    });
+
+    const containerClickSpy = vi.fn();
+    dom.container.addEventListener('click', containerClickSpy);
+
+    adapter.mount(dom.refs, baseSettings, idleStatus, 'zh-CN');
+
+    const panel = dom.nativeSubtitleBtn!.querySelector('.bili-autosub-panel')!;
+    const toggleEnabled = panel.querySelector<HTMLInputElement>(
+      '[data-autosub-role="toggle-enabled"]'
+    )!;
+    const toggleTranslation = panel.querySelector<HTMLInputElement>(
+      '[data-autosub-role="toggle-translation"]'
+    )!;
+    const targetSelect = panel.querySelector<HTMLSelectElement>(
+      '[data-autosub-role="select-target-lang"]'
+    )!;
+    const sourceSelect = panel.querySelector<HTMLSelectElement>(
+      '[data-autosub-role="select-source-lang"]'
+    )!;
+    const modelSelect = panel.querySelector<HTMLSelectElement>(
+      '[data-autosub-role="select-model"]'
+    )!;
+    const downloadBtn = panel.querySelector<HTMLButtonElement>(
+      '[data-autosub-role="download-pack-btn"]'
+    )!;
+    const exportBtn = panel.querySelector<HTMLButtonElement>(
+      '[data-autosub-role="export-srt"]'
+    )!;
+    const optionsBtn = panel.querySelector<HTMLButtonElement>(
+      '[data-autosub-role="open-options"]'
+    )!;
+    const statusBadge = panel.querySelector<HTMLElement>(
+      '[data-autosub-role="status-badge"]'
+    )!;
+
+    // Auto target option + all SUPPORTED_LANGUAGES
+    expect(targetSelect.options[0].value).toBe('auto');
+    expect(targetSelect.options[0].textContent).toBe('跟随浏览器 (简体中文)');
+    expect(targetSelect.options.length).toBe(1 + SUPPORTED_LANGUAGES.length);
+    expect(targetSelect.disabled).toBe(false);
+
+    // Model select contains full catalog
+    expect(modelSelect.options.length).toBe(ASR_MODEL_CATALOG.length);
+
+    // Toggle AutoSub enabled
+    toggleEnabled.checked = true;
+    toggleEnabled.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(callbacks.onToggleEnabled).toHaveBeenCalledWith(true);
+
+    // Toggle translation OFF -> callback fires; update() disables target select while keeping it visible
+    toggleTranslation.checked = false;
+    toggleTranslation.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(callbacks.onToggleTranslation).toHaveBeenCalledWith(false);
+
+    const updatedNoTrans = mergeSettings({
+      ...baseSettings,
+      enabled: true,
+      translationEnabled: false,
+      targetLanguage: 'ja',
+    });
+    adapter.update(
+      updatedNoTrans,
+      { phase: 'running', detectedLanguage: 'en', bufferedUntilSec: 85 },
+      'en-US'
+    );
+
+    expect(targetSelect.disabled).toBe(true);
+    expect(targetSelect.value).toBe('ja');
+    expect(targetSelect.options[0].textContent).toBe('跟随浏览器 (英语)');
+    expect(dom.nativeSubtitleBtn!.classList.contains('bili-autosub-btn-active')).toBe(
+      true
+    );
+
+    // Manual target language override
+    targetSelect.disabled = false;
+    targetSelect.value = 'fr';
+    targetSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(callbacks.onSelectTargetLanguage).toHaveBeenCalledWith('fr');
+
+    // Display mode buttons
+    const translatedModeBtn = panel.querySelector<HTMLButtonElement>(
+      '[data-autosub-role="display-mode"][value="translated"]'
+    )!;
+    translatedModeBtn.click();
+    expect(callbacks.onSelectDisplayMode).toHaveBeenCalledWith('translated');
+
+    // Source language, model, export SRT, options
+    sourceSelect.value = 'ja';
+    sourceSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(callbacks.onSelectSourceLanguage).toHaveBeenCalledWith('ja');
+
+    modelSelect.value = 'onnx-community/whisper-small';
+    modelSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(callbacks.onSelectModel).toHaveBeenCalledWith(
+      'onnx-community/whisper-small'
+    );
+
+    exportBtn.click();
+    expect(callbacks.onExportSrt).toHaveBeenCalledTimes(1);
+
+    optionsBtn.click();
+    expect(callbacks.onOpenOptions).toHaveBeenCalledTimes(1);
+
+    // Status badge transitions & download pack banner
+    expect(downloadBtn.parentElement?.hidden).toBe(true);
+    adapter.update(
+      mergeSettings({ ...baseSettings, enabled: true, translationEnabled: true }),
+      {
+        phase: 'running',
+        detectedLanguage: 'ja',
+        effectiveTargetLanguage: 'zh-Hans',
+        translationDownloadNeeded: { sourceLang: 'ja', targetLang: 'zh-Hans' },
+      },
+      'zh-CN'
+    );
+    expect(statusBadge.textContent).toBe('日语 -> 简体中文');
+    expect(downloadBtn.parentElement?.hidden).toBe(false);
+    downloadBtn.click();
+    expect(callbacks.onRequestTranslationPackDownload).toHaveBeenCalledWith(
+      'ja',
+      'zh-Hans'
+    );
+
+    adapter.update(
+      mergeSettings({ ...baseSettings, enabled: true }),
+      { phase: 'downloading', downloadProgress: 48 },
+      'zh-CN'
+    );
+    expect(statusBadge.textContent).toBe('下载模型 48%');
+
+    // Interacting with controls inside panel NEVER propagates clicks to Bilibili player container
+    expect(containerClickSpy).not.toHaveBeenCalled();
+    expect(callbacks.onNativeSubtitleActivated).not.toHaveBeenCalled();
+  });
+
+  it('clamps expanded popup horizontally inside narrow player bounds on open/hover', () => {
+    const dom = buildMockBilibiliPlayer({
+      nativeMode: 'absent',
+      videoKey: 'video:BV1clamp:p1',
+    });
+    const callbacks = createCallbacks();
+    const adapter = new SubtitleUIAdapter(callbacks);
+
+    adapter.mount(
+      dom.refs,
+      mergeSettings({ enabled: true }),
+      { phase: 'running' },
+      'zh-CN'
+    );
+
+    const syntheticBtn = dom.controlBarRight.querySelector<HTMLElement>(
+      '.bili-autosub-synthetic'
+    )!;
+    const menu = syntheticBtn.querySelector<HTMLElement>(
+      '.bpx-player-ctrl-subtitle-menu'
+    )!;
+
+    // Simulate a narrow player where the centered 272px menu overflows the right edge by 42px
+    vi.spyOn(dom.container, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      right: 400,
+      top: 0,
+      bottom: 300,
+      width: 400,
+      height: 300,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(menu, 'getBoundingClientRect').mockReturnValue({
+      left: 170,
+      right: 442,
+      top: 40,
+      bottom: 260,
+      width: 272,
+      height: 220,
+      x: 170,
+      y: 40,
+      toJSON: () => ({}),
+    });
+
+    syntheticBtn.click();
+    // 400 - 8 (margin) - 442 = -50px shift left to keep menu completely inside player
+    expect(menu.style.getPropertyValue('--bili-autosub-menu-shift-x')).toBe('-50px');
+  });
+});
+
+describe('SubtitleOverlay', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  it('renders bilingual/translated/original cues safely with textContent and toggles status toast properly', () => {
+    const dom = buildMockBilibiliPlayer({ nativeMode: 'absent' });
+    const overlay = new SubtitleOverlay();
+    overlay.mount(dom.videoArea);
+    overlay.applyStyle({ fontSize: 24, bottomOffsetPx: 64, bgOpacity: 0.8 });
+
+    const overlayEl = dom.videoArea.querySelector<HTMLElement>('.bili-autosub-overlay')!;
+    expect(overlayEl).not.toBeNull();
+    expect(overlayEl.style.getPropertyValue('--bili-autosub-font-size')).toBe('24px');
+    expect(overlayEl.style.getPropertyValue('--bili-autosub-bottom-offset')).toBe('64px');
+
+    const toastEl = overlayEl.querySelector<HTMLElement>('.bili-autosub-toast')!;
+    overlay.renderStatusToast({ phase: 'downloading', downloadProgress: 52 });
+    expect(toastEl.hidden).toBe(false);
+    expect(toastEl.textContent).toContain('52%');
+
+    overlay.renderStatusToast({ phase: 'error', errorMessage: 'WebGPU unavailable' });
+    expect(toastEl.hidden).toBe(false);
+    expect(toastEl.classList.contains('is-error')).toBe(true);
+
+    overlay.renderStatusToast({ phase: 'running' });
+    expect(toastEl.hidden).toBe(true);
+
+    // XSS payload must be rendered strictly via textContent, never injected as HTML elements
+    const xssCue: SubtitleCue = {
+      id: 'xss-1',
+      videoKey: 'video:BV1:p1',
+      startTime: 0,
+      endTime: 3,
+      originalText: '<img src=x onerror=alert(1)> Hello',
+      translatedText: '<script>window.__xss=1</script> 你好',
+      detectedLang: 'en',
+      targetLang: 'zh-Hans',
+      createdAt: 100,
+    };
+
+    overlay.renderCues([xssCue], mergeSettings({ displayMode: 'bilingual' }));
+    expect(overlayEl.querySelector('script')).toBeNull();
+    expect(overlayEl.querySelector('img')).toBeNull();
+    expect(
+      overlayEl.querySelector('.bili-autosub-line-primary')?.textContent
+    ).toBe('<script>window.__xss=1</script> 你好');
+    expect(
+      overlayEl.querySelector('.bili-autosub-line-secondary')?.textContent
+    ).toBe('<img src=x onerror=alert(1)> Hello');
+
+    overlay.renderCues([xssCue], mergeSettings({ displayMode: 'translated' }));
+    expect(overlayEl.querySelector('.bili-autosub-line-secondary')).toBeNull();
+    expect(
+      overlayEl.querySelector('.bili-autosub-line-primary')?.textContent
+    ).toBe('<script>window.__xss=1</script> 你好');
+
+    overlay.renderCues([xssCue], mergeSettings({ displayMode: 'original' }));
+    expect(
+      overlayEl.querySelector('.bili-autosub-line-primary')?.textContent
+    ).toBe('<img src=x onerror=alert(1)> Hello');
+
+    // Turning translationEnabled OFF suppresses cached translatedText even when displayMode is bilingual
+    overlay.renderCues(
+      [xssCue],
+      mergeSettings({ displayMode: 'bilingual', translationEnabled: false })
+    );
+    expect(overlayEl.querySelector('.bili-autosub-line-secondary')).toBeNull();
+    expect(
+      overlayEl.querySelector('.bili-autosub-line-primary')?.textContent
+    ).toBe('<img src=x onerror=alert(1)> Hello');
+
+    overlay.setVisible(false);
+    expect(overlayEl.hidden).toBe(true);
+
+    overlay.destroy();
+    expect(dom.videoArea.querySelector('.bili-autosub-overlay')).toBeNull();
+  });
+});

@@ -1,0 +1,348 @@
+export type AsrModelId =
+  | 'onnx-community/whisper-tiny'
+  | 'onnx-community/whisper-base'
+  | 'onnx-community/whisper-small'
+  | 'onnx-community/whisper-large-v3-turbo';
+
+export type AsrBackendPref = 'auto' | 'webgpu' | 'wasm';
+export type TranslationEnginePref = 'auto' | 'chrome-builtin' | 'local-nllb';
+export type TranslationEngineUsed = 'chrome-builtin' | 'local-nllb' | 'none';
+export type SubtitleDisplayMode = 'bilingual' | 'translated' | 'original';
+export type ModelHostPref = 'hf-mirror' | 'huggingface' | 'custom' | 'local-opfs';
+export type AudioCaptureMode = 'auto' | 'mse' | 'stream';
+
+export interface SubtitleStyle {
+  fontSize: number;
+  bottomOffsetPx: number;
+  bgOpacity: number;
+}
+
+export interface ExtensionSettings {
+  enabled: boolean;
+  autoStartWhenNoNativeSubtitle: boolean;
+  asrModelId: AsrModelId;
+  asrBackend: AsrBackendPref;
+  sourceLanguage: string; // 'auto' or canonical BCP-47
+  translationEnabled: boolean;
+  targetLanguage: string; // 'auto' (browser UI language) or canonical BCP-47
+  translationEngine: TranslationEnginePref;
+  displayMode: SubtitleDisplayMode;
+  modelHost: ModelHostPref;
+  customModelHostUrl: string;
+  audioCaptureMode: AudioCaptureMode;
+  subtitleStyle: SubtitleStyle;
+}
+
+export interface SubtitleCue {
+  id: string;
+  videoKey: string;
+  startTime: number;
+  endTime: number;
+  originalText: string;
+  detectedLang: string;
+  translatedText?: string;
+  targetLang?: string;
+  translationEngine?: TranslationEngineUsed;
+  createdAt: number;
+}
+
+export type EnginePhase =
+  | 'idle'
+  | 'downloading'
+  | 'loading'
+  | 'running'
+  | 'paused'
+  | 'error';
+
+export interface EngineStatus {
+  phase: EnginePhase;
+  backend?: 'webgpu' | 'wasm';
+  asrModelId?: AsrModelId;
+  downloadProgress?: number; // 0..100
+  downloadFile?: string;
+  detectedLanguage?: string;
+  effectiveTargetLanguage?: string;
+  translationEngine?: TranslationEngineUsed;
+  translationDownloadNeeded?: {
+    sourceLang: string;
+    targetLang: string;
+  } | null;
+  audioMode?: 'mse' | 'stream' | 'none';
+  bufferedUntilSec?: number;
+  errorMessage?: string;
+}
+
+export interface ModelCacheEntry {
+  modelId: string;
+  cached: boolean;
+  fileCount: number;
+  totalBytes: number;
+  source: 'browser-cache' | 'opfs' | 'none';
+}
+
+export interface ModelCatalogItem {
+  id: AsrModelId;
+  label: string;
+  approxSizeMb: number;
+  description: string;
+  recommendedBackend: 'webgpu' | 'wasm';
+}
+
+export const ASR_MODEL_CATALOG: readonly ModelCatalogItem[] = [
+  {
+    id: 'onnx-community/whisper-tiny',
+    label: 'Whisper Tiny (轻量极速)',
+    approxSizeMb: 75,
+    description: '体积最小，纯 CPU/WASM 也能流畅运行，适合快速尝鲜。',
+    recommendedBackend: 'wasm',
+  },
+  {
+    id: 'onnx-community/whisper-base',
+    label: 'Whisper Base (推荐平衡)',
+    approxSizeMb: 140,
+    description: '速度与多语种准确度均衡，推荐作为默认本地模型。',
+    recommendedBackend: 'webgpu',
+  },
+  {
+    id: 'onnx-community/whisper-small',
+    label: 'Whisper Small (高精度)',
+    approxSizeMb: 260,
+    description: '中/英/日/韩识别质量显著更高，建议开启 WebGPU。',
+    recommendedBackend: 'webgpu',
+  },
+  {
+    id: 'onnx-community/whisper-large-v3-turbo',
+    label: 'Whisper Large V3 Turbo (旗舰)',
+    approxSizeMb: 680,
+    description: '最高识别精度，需要支持 WebGPU 的独立显卡与较大显存。',
+    recommendedBackend: 'webgpu',
+  },
+] as const;
+
+export const NLLB_TRANSLATION_MODEL_ID = 'Xenova/nllb-200-distilled-600M';
+
+// Window bridge protocol between content-main (MAIN world) and content-ui (ISOLATED world)
+export const BILI_AUTOSUB_BRIDGE_SOURCE = 'bili-autosub-bridge';
+
+export type MainToContentMessage =
+  | {
+      source: typeof BILI_AUTOSUB_BRIDGE_SOURCE;
+      direction: 'main-to-content';
+      type: 'MSE_READY';
+      hasAudioBuffer: boolean;
+      mimeType?: string;
+    }
+  | {
+      source: typeof BILI_AUTOSUB_BRIDGE_SOURCE;
+      direction: 'main-to-content';
+      type: 'MSE_AUDIO_SEGMENT';
+      segmentId: string;
+      mimeType: string;
+      fmp4Buffer: ArrayBuffer;
+      startTimeSec: number;
+      durationSec: number;
+      timescale: number;
+      isInit?: boolean;
+    }
+  | {
+      source: typeof BILI_AUTOSUB_BRIDGE_SOURCE;
+      direction: 'main-to-content';
+      type: 'PAGE_TRANSLATOR_RESULT';
+      requestId: string;
+      ok: boolean;
+      availability?: 'available' | 'downloadable' | 'downloading' | 'unavailable';
+      translatedText?: string;
+      detectedLanguage?: string;
+      progress?: number;
+      error?: string;
+    };
+
+export type ContentToMainMessage =
+  | {
+      source: typeof BILI_AUTOSUB_BRIDGE_SOURCE;
+      direction: 'content-to-main';
+      type: 'SET_CAPTURE_ACTIVE';
+      active: boolean;
+      flushBuffered?: boolean;
+    }
+  | {
+      source: typeof BILI_AUTOSUB_BRIDGE_SOURCE;
+      direction: 'content-to-main';
+      type: 'RESET_CAPTURE_BUFFERS';
+    }
+  | {
+      source: typeof BILI_AUTOSUB_BRIDGE_SOURCE;
+      direction: 'content-to-main';
+      type: 'PAGE_TRANSLATOR_CHECK';
+      requestId: string;
+      sourceLang: string;
+      targetLang: string;
+    }
+  | {
+      source: typeof BILI_AUTOSUB_BRIDGE_SOURCE;
+      direction: 'content-to-main';
+      type: 'PAGE_TRANSLATOR_PREPARE';
+      requestId: string;
+      sourceLang: string;
+      targetLang: string;
+    }
+  | {
+      source: typeof BILI_AUTOSUB_BRIDGE_SOURCE;
+      direction: 'content-to-main';
+      type: 'PAGE_TRANSLATOR_RUN';
+      requestId: string;
+      sourceLang: string;
+      targetLang: string;
+      text: string;
+    }
+  | {
+      source: typeof BILI_AUTOSUB_BRIDGE_SOURCE;
+      direction: 'content-to-main';
+      type: 'PAGE_LANG_DETECT';
+      requestId: string;
+      text: string;
+    };
+
+// Runtime messages across Content Script <-> Background Service Worker <-> Offscreen <-> Popup/Options
+export type RuntimeMessage =
+  | {
+      type: 'ENSURE_OFFSCREEN';
+    }
+  | {
+      type: 'GET_BROWSER_LANGUAGE';
+    }
+  | {
+      type: 'CONTENT_HEARTBEAT';
+      videoKey: string;
+      title: string;
+      hasNativeSubtitle: boolean;
+      status: EngineStatus;
+    }
+  | {
+      type: 'TRANSCRIBE_FMP4';
+      target: 'offscreen';
+      jobId: string;
+      tabId?: number;
+      videoKey: string;
+      mimeType: string;
+      fmp4Base64: string;
+      startTimeSec: number;
+      durationSec: number;
+      settings: ExtensionSettings;
+      browserLanguage: string;
+    }
+  | {
+      type: 'TRANSCRIBE_PCM16';
+      target: 'offscreen';
+      jobId: string;
+      tabId?: number;
+      videoKey: string;
+      pcm16Base64: string;
+      sampleRate: number;
+      startTimeSec: number;
+      durationSec: number;
+      settings: ExtensionSettings;
+      browserLanguage: string;
+    }
+  | {
+      type: 'TRANSLATE_CUES';
+      target: 'offscreen';
+      jobId: string;
+      tabId?: number;
+      videoKey: string;
+      cues: Array<{ id: string; text: string; sourceLang: string }>;
+      targetLang: string;
+      settings: ExtensionSettings;
+    }
+  | {
+      type: 'CANCEL_VIDEO_JOBS';
+      target: 'offscreen';
+      tabId?: number;
+      videoKey?: string;
+    }
+  | {
+      type: 'PRELOAD_MODEL';
+      target: 'offscreen';
+      modelId: AsrModelId;
+      settings: ExtensionSettings;
+    }
+  | {
+      type: 'PRELOAD_TRANSLATOR_MODEL';
+      target: 'offscreen';
+      settings: ExtensionSettings;
+    }
+  | {
+      type: 'GET_MODEL_CACHE_STATUS';
+      target: 'offscreen';
+    }
+  | {
+      type: 'CLEAR_MODEL_CACHE';
+      target: 'offscreen';
+      modelId?: string;
+    }
+  | {
+      type: 'ENGINE_STATUS_PUSH';
+      tabId?: number;
+      status: EngineStatus;
+    }
+  | {
+      type: 'CUES_READY_PUSH';
+      tabId?: number;
+      videoKey: string;
+      cues: SubtitleCue[];
+      detectedLanguage: string;
+      bufferedUntilSec?: number;
+    }
+  | {
+      type: 'TRANSLATED_CUES_PUSH';
+      tabId?: number;
+      videoKey: string;
+      translations: Array<{
+        id: string;
+        translatedText: string;
+        targetLang: string;
+        engine: TranslationEngineUsed;
+      }>;
+    }
+  | {
+      type: 'OFFSCREEN_REQUEST_PAGE_TRANSLATE';
+      tabId: number;
+      requestId: string;
+      sourceLang: string;
+      targetLang: string;
+      text: string;
+    }
+  | {
+      type: 'CONTENT_TRANSLATE_ON_PAGE';
+      requestId: string;
+      sourceLang: string;
+      targetLang: string;
+      text: string;
+    }
+  | {
+      type: 'GET_ACTIVE_TAB_STATE';
+    }
+  | {
+      type: 'POPUP_UPDATE_SETTINGS';
+      patch: Partial<ExtensionSettings>;
+    }
+  | {
+      type: 'CONTENT_EXPORT_SRT';
+    }
+  | {
+      type: 'OPEN_OPTIONS_PAGE';
+    }
+  | {
+      type: 'CONTENT_GET_STATE';
+    };
+
+export interface ActiveTabState {
+  isBilibiliVideo: boolean;
+  tabId?: number;
+  title?: string;
+  videoKey?: string;
+  hasNativeSubtitle?: boolean;
+  browserLanguage: string;
+  status: EngineStatus;
+  settings: ExtensionSettings;
+}

@@ -1,0 +1,26 @@
+{
+  "name": "biliweb-autosub",
+  "version": "1.0.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "description": "Chrome MV3 extension for 100% local Whisper ASR subtitle generation and offline auto-translation on Bilibili web videos.",
+  "scripts": {
+    "build": "node scripts/generate-icons.mjs && node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "verify": "npm run typecheck && npm run build && npm test"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^4.4.0"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.3.10",
+    "@types/node": "^24.0.0",
+    "jsdom": "^31.3.0",
+    "typescript": "5.9.3",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  }
+}

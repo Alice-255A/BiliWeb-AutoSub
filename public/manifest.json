@@ -1,0 +1,69 @@
+{
+  "manifest_version": 3,
+  "name": "BiliWeb AutoSub - Bilibili 本地AI字幕与翻译",
+  "version": "1.0.0",
+  "description": "纯本地语音识别生成 Bilibili 视频字幕，自动检测语种并本地翻译为浏览器默认语言，无缝复用原生字幕按钮。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "storage",
+    "offscreen",
+    "unlimitedStorage"
+  ],
+  "host_permissions": [
+    "https://www.bilibili.com/*",
+    "https://huggingface.co/*",
+    "https://*.hf.co/*",
+    "https://hf-mirror.com/*"
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "BiliWeb AutoSub 本地AI字幕",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "options_page": "options.html",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.bilibili.com/video/*",
+        "https://www.bilibili.com/bangumi/play/*",
+        "https://www.bilibili.com/list/*",
+        "https://www.bilibili.com/cheese/play/*"
+      ],
+      "js": ["content-main.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.bilibili.com/video/*",
+        "https://www.bilibili.com/bangumi/play/*",
+        "https://www.bilibili.com/list/*",
+        "https://www.bilibili.com/cheese/play/*"
+      ],
+      "js": ["content-ui.js"],
+      "css": ["styles.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["audio-worklet.js", "ort/*"],
+      "matches": ["https://www.bilibili.com/*", "chrome-extension://*/*"]
+    }
+  ]
+}

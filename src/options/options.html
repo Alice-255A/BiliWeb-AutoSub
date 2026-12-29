@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>BiliWeb AutoSub - 模型管理与高级设置</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <main class="options-container">
+      <header class="page-header">
+        <div>
+          <h1>BiliWeb AutoSub 设置与本地模型管理</h1>
+          <p>
+            语音识别全程运行于本地 WebGPU / WASM，首次缓存模型或导入本地模型文件夹后即可完全离线运行。
+          </p>
+        </div>
+        <div class="env-badges">
+          <span id="envWebGpu" class="badge">检测 WebGPU...</span>
+          <span id="envChromeTranslator" class="badge">检测 Chrome 内置翻译...</span>
+          <span id="envBrowserLang" class="badge">浏览器语言...</span>
+        </div>
+      </header>
+
+      <!-- Section 1: Local Whisper ASR Models -->
+      <section class="panel">
+        <div class="panel-head">
+          <h2>1. 本地语音识别模型 (Whisper ONNX)</h2>
+          <button type="button" id="btnRefreshCache" class="btn btn-secondary btn-sm">
+            刷新缓存状态
+          </button>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="optAsrBackend">推理硬件加速</label>
+            <select id="optAsrBackend">
+              <option value="auto">自动 (优先 WebGPU，不支持时回退 WASM)</option>
+              <option value="webgpu">优先 WebGPU (显卡加速)</option>
+              <option value="wasm">仅 CPU (WebAssembly)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="optSourceLang">默认音频识别语言</label>
+            <select id="optSourceLang"></select>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="optModelHost">模型下载镜像源</label>
+            <select id="optModelHost">
+              <option value="hf-mirror">HF-Mirror 国内镜像 (失败自动回退官方)</option>
+              <option value="huggingface">Hugging Face 官方 (失败自动回退镜像)</option>
+              <option value="custom">自定义镜像 URL</option>
+              <option value="local-opfs">仅使用已导入的本地模型文件 (完全断网)</option>
+            </select>
+          </div>
+          <div class="field" id="customHostField">
+            <label for="optCustomHostUrl">自定义镜像地址</label>
+            <input
+              type="url"
+              id="optCustomHostUrl"
+              placeholder="https://your-mirror.example.com/"
+            />
+          </div>
+        </div>
+
+        <div id="modelList" class="model-list"></div>
+
+        <div id="downloadProgressCard" class="download-card hidden">
+          <div class="download-head">
+            <span id="downloadFileLabel">准备下载模型...</span>
+            <span id="downloadPctLabel">0%</span>
+          </div>
+          <div class="progress-bar">
+            <div id="downloadProgressBar" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div class="local-import-box">
+          <div>
+            <strong>导入本地模型文件夹 (100% 离线 OPFS)</strong>
+            <p class="hint">
+              可选择预先下载到本地磁盘的 Whisper ONNX 目录（含 config.json、tokenizer.json、preprocessor_config.json 及 onnx/*.onnx），导入后彻底不依赖任何网络。
+            </p>
+          </div>
+          <div class="import-controls">
+            <select id="importTargetModel"></select>
+            <label class="btn btn-secondary btn-sm file-btn">
+              选择本地模型文件夹
+              <input type="file" id="inputLocalModelDir" webkitdirectory multiple hidden />
+            </label>
+          </div>
+          <div id="importStatus" class="hint"></div>
+        </div>
+      </section>
+
+      <!-- Section 2: Local Auto-Translation -->
+      <section class="panel">
+        <div class="panel-head">
+          <h2>2. 本地自动翻译设置</h2>
+        </div>
+
+        <label class="check-row">
+          <input type="checkbox" id="optTranslationEnabled" />
+          <span>启用自动翻译（检测到视频语种与目标语言不同时自动翻译；可随时关闭）</span>
+        </label>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="optTargetLang">默认翻译目标语言</label>
+            <select id="optTargetLang"></select>
+          </div>
+          <div class="field">
+            <label for="optTranslationEngine">本地翻译引擎</label>
+            <select id="optTranslationEngine">
+              <option value="auto">自动 (优先 Chrome 内置离线翻译，回退本地 NLLB-200)</option>
+              <option value="chrome-builtin">仅 Chrome 内置离线翻译 API</option>
+              <option value="local-nllb">仅本地 NLLB-200 ONNX 模型</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="sub-box">
+          <div class="sub-box-head">
+            <strong>Chrome 内置离线语言包预下载</strong>
+            <span id="chromePackStatus" class="hint"></span>
+          </div>
+          <div class="inline-controls">
+            <select id="packSourceLang"></select>
+            <span>-&gt;</span>
+            <select id="packTargetLang"></select>
+            <button type="button" id="btnPrepareChromePack" class="btn btn-primary btn-sm">
+              检测并下载语言包
+            </button>
+          </div>
+        </div>
+
+        <div class="sub-box">
+          <div class="sub-box-head">
+            <strong>备选本地翻译模型 (Xenova/nllb-200-distilled-600M)</strong>
+            <span id="nllbCacheStatus" class="hint">检测中...</span>
+          </div>
+          <div class="inline-controls">
+            <button type="button" id="btnPreloadNllb" class="btn btn-secondary btn-sm">
+              预下载本地 NLLB-200
+            </button>
+            <button type="button" id="btnClearAllCache" class="btn btn-danger btn-sm">
+              清空全部本地模型缓存
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 3: Player & Subtitle Appearance -->
+      <section class="panel">
+        <div class="panel-head">
+          <h2>3. Bilibili 播放器与字幕样式</h2>
+        </div>
+
+        <label class="check-row">
+          <input type="checkbox" id="optAutoStartNoNative" />
+          <span>当 Bilibili 视频没有官方/AI 原生字幕时，自动启用本地识别字幕</span>
+        </label>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="optDisplayMode">字幕显示模式</label>
+            <select id="optDisplayMode">
+              <option value="bilingual">双语对照 (上行译文 + 下行小字原文)</option>
+              <option value="translated">仅显示译文</option>
+              <option value="original">仅显示原文</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="optAudioMode">音频采集模式</label>
+            <select id="optAudioMode">
+              <option value="auto">自动 (优先 MSE 预缓冲，回退实时流捕获)</option>
+              <option value="mse">仅 MSE 音频段预缓冲 (零延迟、支持静音/倍速)</option>
+              <option value="stream">仅实时音频流捕获 (AudioWorklet)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="field">
+            <label for="optFontSize">字幕字号：<span id="fontSizeVal">22px</span></label>
+            <input type="range" id="optFontSize" min="14" max="36" step="1" />
+          </div>
+          <div class="field">
+            <label for="optBottomOffset">距底部偏移：<span id="bottomOffsetVal">54px</span></label>
+            <input type="range" id="optBottomOffset" min="20" max="160" step="2" />
+          </div>
+          <div class="field">
+            <label for="optBgOpacity">背景不透明度：<span id="bgOpacityVal">72%</span></label>
+            <input type="range" id="optBgOpacity" min="0.2" max="0.95" step="0.05" />
+          </div>
+        </div>
+
+        <div class="preview-stage">
+          <div id="stylePreviewPill" class="preview-pill">
+            <div class="preview-primary">这是一条实时本地识别并自动翻译的双语字幕预览</div>
+            <div class="preview-secondary">This is a live local ASR and offline translation subtitle preview</div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="options.js"></script>
+  </body>
+</html>
