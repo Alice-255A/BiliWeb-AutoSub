@@ -58,6 +58,7 @@ export interface EngineStatus {
   phase: EnginePhase;
   backend?: 'webgpu' | 'wasm';
   asrModelId?: AsrModelId;
+  downloadKind?: 'asr' | 'translation';
   downloadProgress?: number; // 0..100
   downloadFile?: string;
   detectedLanguage?: string;
@@ -143,6 +144,12 @@ export type MainToContentMessage =
       durationSec: number;
       timescale: number;
       isInit?: boolean;
+    }
+  | {
+      source: typeof BILI_AUTOSUB_BRIDGE_SOURCE;
+      direction: 'main-to-content';
+      type: 'URL_CHANGED';
+      href: string;
     }
   | {
       source: typeof BILI_AUTOSUB_BRIDGE_SOURCE;
@@ -270,6 +277,12 @@ export type RuntimeMessage =
       type: 'PRELOAD_TRANSLATOR_MODEL';
       target: 'offscreen';
       settings: ExtensionSettings;
+    }
+  | {
+      type: 'CHROME_TRANSLATION_PACK_READY';
+      target: 'offscreen';
+      sourceLang: string;
+      targetLang: string;
     }
   | {
       type: 'GET_MODEL_CACHE_STATUS';

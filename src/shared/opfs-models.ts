@@ -80,9 +80,10 @@ async function readNestedFile(
 
 async function measureDirectory(
   dir: FileSystemDirectoryHandle
-): Promise<{ fileCount: number; totalBytes: number }> {
+): Promise<{ fileCount: number; totalBytes: number; hasWeights: boolean }> {
   let fileCount = 0;
   let totalBytes = 0;
+  let hasWeights = false;
 
   const iterable = dir as unknown as {
     values(): AsyncIterableIterator<FileSystemHandle>;
@@ -93,13 +94,19 @@ async function measureDirectory(
       const file = await (handle as FileSystemFileHandle).getFile();
       fileCount++;
       totalBytes += file.size;
+      if (/\.(onnx|onnx_data)$/i.test(handle.name)) {
+        hasWeights = true;
+      }
     } else if (handle.kind === 'directory') {
       const sub = await measureDirectory(handle as FileSystemDirectoryHandle);
       fileCount += sub.fileCount;
       totalBytes += sub.totalBytes;
+      if (sub.hasWeights) {
+        hasWeights = true;
+      }
     }
   }
-  return { fileCount, totalBytes };
+  return { fileCount, totalBytes, hasWeights };
 }
 
 export async function saveLocalModelFiles(
@@ -153,7 +160,7 @@ export async function listLocalOpfsModels(): Promise<ModelCacheEntry[]> {
       const stats = await measureDirectory(handle as FileSystemDirectoryHandle);
       entries.push({
         modelId: unsanitizeModelDirName(handle.name),
-        cached: stats.fileCount > 0,
+        cached: stats.hasWeights,
         fileCount: stats.fileCount,
         totalBytes: stats.totalBytes,
         source: 'opfs',

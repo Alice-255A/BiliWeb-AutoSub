@@ -229,6 +229,11 @@ export class SubtitleUIAdapter {
 
     // 9. Keep divider state synced if native subtitle tracks exist above panel
     this.syncPanelDivider();
+
+    // 10. Reposition synthetic button if Bilibili inserted volume/setting controls after initial mount
+    if (this.syntheticBtn && this.refs?.controlBarRight) {
+      this.ensureSyntheticSlotPosition(this.refs.controlBarRight, this.syntheticBtn);
+    }
   }
 
   isNativeSubtitleActive(): boolean {
@@ -391,6 +396,8 @@ export class SubtitleUIAdapter {
 
     if (this.syntheticBtn.parentElement !== controlBarRight) {
       this.insertAtSubtitleSlot(controlBarRight, this.syntheticBtn);
+    } else {
+      this.ensureSyntheticSlotPosition(controlBarRight, this.syntheticBtn);
     }
 
     const menuContent = this.syntheticBtn.querySelector<HTMLElement>(
@@ -437,16 +444,34 @@ export class SubtitleUIAdapter {
     return btn;
   }
 
+  private findSubtitleSlotAnchor(controlBarRight: HTMLElement): HTMLElement | null {
+    for (const selector of SUBTITLE_SLOT_AFTER_SELECTORS) {
+      const anchor = controlBarRight.querySelector<HTMLElement>(selector);
+      if (anchor && anchor.parentElement === controlBarRight) {
+        return anchor;
+      }
+    }
+    return null;
+  }
+
+  private ensureSyntheticSlotPosition(
+    controlBarRight: HTMLElement,
+    syntheticBtn: HTMLElement
+  ): void {
+    const anchor = this.findSubtitleSlotAnchor(controlBarRight);
+    if (anchor && syntheticBtn.nextElementSibling !== anchor) {
+      controlBarRight.insertBefore(syntheticBtn, anchor);
+    }
+  }
+
   private insertAtSubtitleSlot(
     controlBarRight: HTMLElement,
     syntheticBtn: HTMLElement
   ): void {
-    for (const selector of SUBTITLE_SLOT_AFTER_SELECTORS) {
-      const anchor = controlBarRight.querySelector<HTMLElement>(selector);
-      if (anchor && anchor.parentElement === controlBarRight) {
-        controlBarRight.insertBefore(syntheticBtn, anchor);
-        return;
-      }
+    const anchor = this.findSubtitleSlotAnchor(controlBarRight);
+    if (anchor) {
+      controlBarRight.insertBefore(syntheticBtn, anchor);
+      return;
     }
     controlBarRight.prepend(syntheticBtn);
   }
@@ -575,19 +600,35 @@ export class SubtitleUIAdapter {
    * Keeps the expanded subtitle menu horizontally inside the player container
    * even on narrow windows where the CC button sits near the right edge.
    */
-  private clampMenuWithinPlayer(): void {
+  private clampMenuWithinPlayer(allowDeferredRetry = true): void {
     const hostBtn = this.getHostButton();
     const container = this.refs?.container;
     if (!hostBtn || !container) return;
 
+    const box = hostBtn.querySelector<HTMLElement>('.bpx-player-ctrl-subtitle-box');
     const menu = hostBtn.querySelector<HTMLElement>('.bpx-player-ctrl-subtitle-menu');
     if (!menu) return;
 
+    const shiftTarget = box ?? menu;
+    shiftTarget.style.setProperty('--bili-autosub-menu-shift-x', '0px');
     menu.style.setProperty('--bili-autosub-menu-shift-x', '0px');
 
     const containerRect = container.getBoundingClientRect();
     const menuRect = menu.getBoundingClientRect();
-    if (containerRect.width <= 0 || menuRect.width <= 0) return;
+    if (containerRect.width <= 0 || menuRect.width <= 0) {
+      // Native Bilibili menus may become display:block after a short hover delay
+      if (allowDeferredRetry && typeof window !== 'undefined') {
+        if (typeof window.requestAnimationFrame === 'function') {
+          window.requestAnimationFrame(() => {
+            this.clampMenuWithinPlayer(false);
+          });
+        }
+        setTimeout(() => {
+          this.clampMenuWithinPlayer(false);
+        }, 180);
+      }
+      return;
+    }
 
     const margin = 8;
     let shiftX = 0;
@@ -598,7 +639,11 @@ export class SubtitleUIAdapter {
     }
 
     if (shiftX !== 0) {
-      menu.style.setProperty('--bili-autosub-menu-shift-x', `${Math.round(shiftX)}px`);
+      const shiftVal = `${Math.round(shiftX)}px`;
+      shiftTarget.style.setProperty('--bili-autosub-menu-shift-x', shiftVal);
+      if (shiftTarget !== menu) {
+        menu.style.setProperty('--bili-autosub-menu-shift-x', shiftVal);
+      }
     }
   }
 
@@ -680,7 +725,10 @@ export class SubtitleUIAdapter {
           0,
           Math.min(100, Math.round(status.downloadProgress ?? 0))
         );
-        badge.textContent = `下载模型 ${pct}%`;
+        badge.textContent =
+          status.downloadKind === 'translation'
+            ? `下载翻译 ${pct}%`
+            : `下载模型 ${pct}%`;
         badge.classList.add('is-loading');
         if (status.downloadFile) {
           meta.textContent = status.downloadFile;

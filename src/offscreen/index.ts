@@ -46,6 +46,7 @@ let bridgeSeq = 0;
 let currentBackend: 'webgpu' | 'wasm' | undefined;
 let currentAsrModelId: AsrModelId | undefined;
 let activeStatusTabId: number | undefined;
+let activeTranslationTabId: number | undefined;
 
 const asrPending = new Map<
   string,
@@ -58,6 +59,10 @@ const asrPending = new Map<
 const jobQueue: QueuedJob[] = [];
 let activeJob: QueuedJob | null = null;
 let processingQueue = false;
+
+const translationQueue: QueuedJob[] = [];
+let activeTranslationJob: QueuedJob | null = null;
+let processingTranslationQueue = false;
 
 function getOrtBaseUrl(): string {
   return chrome.runtime.getURL('ort/');
@@ -102,7 +107,7 @@ function ensureAsrWorker(): Worker {
       pushEngineStatus(activeStatusTabId, {
         phase,
         asrModelId: (msg.modelId as AsrModelId) ?? currentAsrModelId,
-        backend: currentBackend,
+        downloadKind: 'asr',
         downloadProgress: msg.progress,
         downloadFile: msg.file ?? msg.modelId,
       });
@@ -197,10 +202,11 @@ const translator = new LocalTranslationCoordinator({
       workerUrl: chrome.runtime.getURL('translate.worker.js'),
       ortBaseUrl: getOrtBaseUrl(),
       onProgress: (ev) => {
-        pushEngineStatus(activeStatusTabId, {
-          phase: ev.status === 'ready' ? 'loading' : 'downloading',
+        pushEngineStatus(activeTranslationTabId ?? activeStatusTabId, {
+          phase: ev.status === 'ready' ? 'running' : 'downloading',
           asrModelId: currentAsrModelId,
           backend: currentBackend,
+          downloadKind: 'translation',
           downloadProgress: ev.progress,
           downloadFile: ev.file ?? ev.modelId,
         });
@@ -247,6 +253,58 @@ async function drainQueue(): Promise<void> {
   }
 }
 
+function enqueueTranslationJob(job: QueuedJob): void {
+  translationQueue.push(job);
+  void drainTranslationQueue();
+}
+
+async function drainTranslationQueue(): Promise<void> {
+  if (processingTranslationQueue) return;
+  processingTranslationQueue = true;
+
+  try {
+    while (translationQueue.length > 0) {
+      const next = translationQueue.shift()!;
+      if (next.cancelled) continue;
+
+      activeTranslationJob = next;
+      activeTranslationTabId = next.tabId;
+
+      try {
+        await next.run(() => next.cancelled);
+      } catch {
+        // Translation failures must never break ASR subtitle rendering
+      } finally {
+        if (activeTranslationJob === next) {
+          activeTranslationJob = null;
+        }
+      }
+    }
+  } finally {
+    processingTranslationQueue = false;
+  }
+}
+
+function cancelTranslationJobs(tabId?: number, videoKey?: string): void {
+  const matches = (job: QueuedJob): boolean => {
+    if (videoKey && job.videoKey === videoKey) return true;
+    if (typeof tabId === 'number' && job.tabId === tabId) return true;
+    if (!videoKey && typeof tabId !== 'number') return true;
+    return false;
+  };
+
+  for (let i = translationQueue.length - 1; i >= 0; i--) {
+    if (matches(translationQueue[i])) {
+      translationQueue[i].cancelled = true;
+      translationQueue.splice(i, 1);
+    }
+  }
+
+  if (activeTranslationJob && matches(activeTranslationJob)) {
+    activeTranslationJob.cancelled = true;
+  }
+}
+
 function cancelVideoJobs(tabId?: number, videoKey?: string): void {
   const matches = (job: QueuedJob): boolean => {
     if (videoKey && job.videoKey === videoKey) return true;
@@ -266,12 +324,106 @@ function cancelVideoJobs(tabId?: number, videoKey?: string): void {
     activeJob.cancelled = true;
   }
 
+  cancelTranslationJobs(tabId, videoKey);
+
   if (asrWorker) {
     asrWorker.postMessage({
       type: 'RESET_VIDEO',
       videoKey,
     } satisfies AsrWorkerRequest);
   }
+}
+
+async function runCueTranslationBatch(params: {
+  tabId?: number;
+  videoKey: string;
+  cues: Array<{ id: string; text: string; sourceLang: string }>;
+  targetLang: string;
+  settings: ExtensionSettings;
+  isCancelled: () => boolean;
+}): Promise<void> {
+  const { tabId, videoKey, cues, targetLang, settings, isCancelled } = params;
+  if (cues.length === 0 || !settings.translationEnabled) return;
+
+  let lastEngine: TranslationEngineUsed = 'none';
+  let downloadNeeded: { sourceLang: string; targetLang: string } | null = null;
+  let notifiedDownloadPair = '';
+
+  for (const item of cues) {
+    if (isCancelled()) return;
+    if (!shouldTranslateLanguage(item.sourceLang, targetLang, settings.translationEnabled)) {
+      continue;
+    }
+
+    // Surface 1-click Chrome offline pack banner IMMEDIATELY before any slow NLLB download
+    if (
+      settings.translationEngine === 'auto' ||
+      settings.translationEngine === 'chrome-builtin'
+    ) {
+      const pairKey = `${item.sourceLang}->${targetLang}`;
+      if (notifiedDownloadPair !== pairKey) {
+        const chromeAvail = await translator.checkChromeAvailability(
+          item.sourceLang,
+          targetLang
+        );
+        if (isCancelled()) return;
+        if (chromeAvail === 'downloadable' || chromeAvail === 'downloading') {
+          notifiedDownloadPair = pairKey;
+          downloadNeeded = { sourceLang: item.sourceLang, targetLang };
+          pushEngineStatus(tabId, {
+            phase: 'running',
+            backend: currentBackend,
+            asrModelId: currentAsrModelId,
+            effectiveTargetLanguage: targetLang,
+            translationDownloadNeeded: downloadNeeded,
+          });
+        }
+      }
+    }
+
+    const res = await translator.translate({
+      text: item.text,
+      sourceLang: item.sourceLang,
+      targetLang,
+      settings,
+      tabId,
+    });
+    if (isCancelled()) return;
+
+    if (res.downloadNeeded) {
+      downloadNeeded = res.downloadNeeded;
+    } else if (res.engine === 'chrome-builtin') {
+      downloadNeeded = null;
+    }
+
+    if (res.translatedText) {
+      lastEngine = res.engine;
+      pushRuntimeMessage({
+        type: 'TRANSLATED_CUES_PUSH',
+        tabId,
+        videoKey,
+        translations: [
+          {
+            id: item.id,
+            translatedText: res.translatedText,
+            targetLang,
+            engine: res.engine,
+          },
+        ],
+      });
+    }
+  }
+
+  if (isCancelled()) return;
+
+  pushEngineStatus(tabId, {
+    phase: 'running',
+    backend: currentBackend,
+    asrModelId: currentAsrModelId,
+    effectiveTargetLanguage: targetLang,
+    translationEngine: lastEngine,
+    translationDownloadNeeded: downloadNeeded,
+  });
 }
 
 async function runTranscriptionPipeline(params: {
@@ -355,9 +507,8 @@ async function runTranscriptionPipeline(params: {
   const detectedLanguage = asrRes.detectedLanguage ?? 'unknown';
 
   let lastTranslationEngine: TranslationEngineUsed = 'none';
-  let downloadNeeded: { sourceLang: string; targetLang: string } | null = null;
-
   const cues: SubtitleCue[] = [];
+  const cuesNeedingTranslation: Array<{ id: string; text: string; sourceLang: string }> = [];
   const now = Date.now();
 
   for (let i = 0; i < rawCues.length; i++) {
@@ -381,24 +532,19 @@ async function runTranscriptionPipeline(params: {
         settings.translationEnabled
       )
     ) {
-      const tr = await translator.translate({
-        text: raw.text,
-        sourceLang: cueLang,
-        targetLang: effectiveTarget,
-        settings,
-        tabId,
-      });
-
-      if (isCancelled()) return;
-
-      if (tr.downloadNeeded) {
-        downloadNeeded = tr.downloadNeeded;
-      }
-      if (tr.translatedText) {
-        cue.translatedText = tr.translatedText;
+      // Attach instant LRU cache hits synchronously; queue uncached lines asynchronously
+      const cached = translator.getCachedTranslation(cueLang, effectiveTarget, raw.text);
+      if (cached) {
+        cue.translatedText = cached.translatedText;
         cue.targetLang = effectiveTarget;
-        cue.translationEngine = tr.engine;
-        lastTranslationEngine = tr.engine;
+        cue.translationEngine = cached.engine;
+        lastTranslationEngine = cached.engine;
+      } else {
+        cuesNeedingTranslation.push({
+          id: cue.id,
+          text: raw.text,
+          sourceLang: cueLang,
+        });
       }
     }
 
@@ -407,6 +553,7 @@ async function runTranscriptionPipeline(params: {
 
   if (isCancelled()) return;
 
+  // Push recognized cues IMMEDIATELY so subtitles render with zero translation blocking
   if (cues.length > 0) {
     pushRuntimeMessage({
       type: 'CUES_READY_PUSH',
@@ -425,14 +572,36 @@ async function runTranscriptionPipeline(params: {
     detectedLanguage,
     effectiveTargetLanguage: effectiveTarget,
     translationEngine: lastTranslationEngine,
-    translationDownloadNeeded: downloadNeeded,
     audioMode,
     bufferedUntilSec,
   });
+
+  // Translate asynchronously on the separate translation queue so ASR never stalls
+  if (cuesNeedingTranslation.length > 0) {
+    enqueueTranslationJob({
+      id: `auto-tr-${jobId}`,
+      tabId,
+      videoKey,
+      cancelled: false,
+      run: async (isTransCancelled) => {
+        await runCueTranslationBatch({
+          tabId,
+          videoKey,
+          cues: cuesNeedingTranslation,
+          targetLang: effectiveTarget,
+          settings,
+          isCancelled: isTransCancelled,
+        });
+      },
+    });
+  }
 }
 
 async function getModelCacheStatus(): Promise<ModelCacheEntry[]> {
-  const browserStats = new Map<string, { fileCount: number; totalBytes: number }>();
+  const browserStats = new Map<
+    string,
+    { fileCount: number; totalBytes: number; hasWeights: boolean }
+  >();
 
   if (typeof caches !== 'undefined') {
     try {
@@ -463,9 +632,13 @@ async function getModelCacheStatus(): Promise<ModelCacheEntry[]> {
         const prev = browserStats.get(matchedModel) ?? {
           fileCount: 0,
           totalBytes: 0,
+          hasWeights: false,
         };
         prev.fileCount += 1;
         prev.totalBytes += size;
+        if (/\.(onnx|onnx_data)(\?|$)/i.test(url)) {
+          prev.hasWeights = true;
+        }
         browserStats.set(matchedModel, prev);
       }
     } catch {
@@ -484,9 +657,9 @@ async function getModelCacheStatus(): Promise<ModelCacheEntry[]> {
     const bStat = browserStats.get(modelId);
     const oStat = opfsMap.get(modelId);
 
-    if (oStat?.cached && (!bStat || bStat.fileCount === 0)) {
+    if (oStat?.cached && (!bStat || !bStat.hasWeights)) {
       results.push(oStat);
-    } else if (bStat && bStat.fileCount > 0) {
+    } else if (bStat && bStat.hasWeights) {
       results.push({
         modelId,
         cached: true,
@@ -496,6 +669,15 @@ async function getModelCacheStatus(): Promise<ModelCacheEntry[]> {
       });
     } else if (oStat?.cached) {
       results.push(oStat);
+    } else if (bStat && bStat.fileCount > 0) {
+      // Partial download (metadata only, missing ONNX weights)
+      results.push({
+        modelId,
+        cached: false,
+        fileCount: bStat.fileCount,
+        totalBytes: bStat.totalBytes,
+        source: 'browser-cache',
+      });
     } else {
       results.push({
         modelId,
@@ -622,71 +804,32 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
 
     case 'TRANSLATE_CUES': {
       const tabId = message.tabId ?? sender.tab?.id;
-      enqueueJob({
+      enqueueTranslationJob({
         id: message.jobId,
         tabId,
         videoKey: message.videoKey,
         cancelled: false,
         run: async (isCancelled) => {
-          const translations: Array<{
-            id: string;
-            translatedText: string;
-            targetLang: string;
-            engine: TranslationEngineUsed;
-          }> = [];
-
-          let lastEngine: TranslationEngineUsed = 'none';
-          let downloadNeeded: { sourceLang: string; targetLang: string } | null = null;
-
-          for (const item of message.cues) {
-            if (isCancelled()) return;
-            const res = await translator.translate({
-              text: item.text,
-              sourceLang: item.sourceLang,
-              targetLang: message.targetLang,
-              settings: message.settings,
-              tabId,
-            });
-            if (isCancelled()) return;
-
-            if (res.downloadNeeded) {
-              downloadNeeded = res.downloadNeeded;
-            }
-            if (res.translatedText) {
-              translations.push({
-                id: item.id,
-                translatedText: res.translatedText,
-                targetLang: message.targetLang,
-                engine: res.engine,
-              });
-              lastEngine = res.engine;
-            }
-          }
-
-          if (isCancelled()) return;
-
-          if (translations.length > 0) {
-            pushRuntimeMessage({
-              type: 'TRANSLATED_CUES_PUSH',
-              tabId,
-              videoKey: message.videoKey,
-              translations,
-            });
-          }
-
-          if (downloadNeeded || lastEngine !== 'none') {
-            pushEngineStatus(tabId, {
-              phase: 'running',
-              backend: currentBackend,
-              asrModelId: currentAsrModelId,
-              effectiveTargetLanguage: message.targetLang,
-              translationEngine: lastEngine,
-              translationDownloadNeeded: downloadNeeded,
-            });
-          }
+          await runCueTranslationBatch({
+            tabId,
+            videoKey: message.videoKey,
+            cues: message.cues,
+            targetLang: message.targetLang,
+            settings: message.settings,
+            isCancelled,
+          });
         },
       });
       sendResponse({ ok: true, queued: true, jobId: message.jobId });
+      return false;
+    }
+
+    case 'CHROME_TRANSLATION_PACK_READY': {
+      const tabId = sender.tab?.id;
+      // Abort any slow in-flight NLLB download/queue so re-translation uses Chrome Built-in immediately
+      cancelTranslationJobs(tabId);
+      translator.disposeNllb();
+      sendResponse({ ok: true });
       return false;
     }
 
@@ -725,7 +868,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
     }
 
     case 'PRELOAD_TRANSLATOR_MODEL': {
-      activeStatusTabId = sender.tab?.id;
+      activeTranslationTabId = sender.tab?.id;
       translator
         .preloadNllb(message.settings)
         .then(() => sendResponse({ ok: true }))

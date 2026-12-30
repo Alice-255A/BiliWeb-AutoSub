@@ -1,6 +1,7 @@
 import {
   normalizeLanguageCode,
   resolveTargetLanguage,
+  toChromeTranslatorCode,
 } from '@/shared/languages';
 import {
   DEFAULT_SETTINGS,
@@ -54,6 +55,7 @@ class BiliAutoSubController {
   private readonly audioCoordinator: AudioCoordinator;
   private readonly observer: BilibiliObserver;
   private unsubscribeSettings: (() => void) | null = null;
+  private settingsChain: Promise<void> = Promise.resolve();
 
   constructor() {
     this.uiAdapter = new SubtitleUIAdapter({
@@ -118,7 +120,7 @@ class BiliAutoSubController {
     await this.fetchBrowserLanguage();
 
     this.unsubscribeSettings = onSettingsChanged((next) => {
-      void this.handleSettingsUpdated(next);
+      this.enqueueSettingsUpdate(next);
     });
 
     chrome.runtime.onMessage.addListener((message: RuntimeMessage, _sender, sendResponse) => {
@@ -156,9 +158,16 @@ class BiliAutoSubController {
     }
   }
 
+  private enqueueSettingsUpdate(next: ExtensionSettings): Promise<void> {
+    this.settingsChain = this.settingsChain
+      .then(() => this.handleSettingsUpdated(next))
+      .catch(() => {});
+    return this.settingsChain;
+  }
+
   private async patchSettings(patch: Partial<ExtensionSettings>): Promise<void> {
     const next = await saveSettings(patch);
-    await this.handleSettingsUpdated(next);
+    await this.enqueueSettingsUpdate(next);
   }
 
   private async handleSettingsUpdated(next: ExtensionSettings): Promise<void> {
@@ -184,7 +193,7 @@ class BiliAutoSubController {
       await this.audioCoordinator.setActive(true, next.audioCaptureMode);
     }
 
-    // If model or source language changed while running, cancel pending queue so new jobs use updated settings
+    // If model or source language changed while running, cancel pending queue and replay buffered MSE audio
     if (
       this.sessionActive &&
       (prev.asrModelId !== next.asrModelId ||
@@ -192,6 +201,17 @@ class BiliAutoSubController {
         prev.sourceLanguage !== next.sourceLanguage)
     ) {
       this.cancelOffscreenJobs(this.videoKey);
+      this.timeline.reset(this.videoKey);
+      this.overlay.renderCues([], next);
+      this.updateStatus({
+        phase: 'loading',
+        backend: undefined,
+        asrModelId: next.asrModelId,
+        detectedLanguage: undefined,
+        bufferedUntilSec: 0,
+        errorMessage: undefined,
+      });
+      this.audioCoordinator.replayBufferedMse();
     }
 
     // Retroactively translate existing timeline cues when translation settings change
@@ -276,7 +296,7 @@ class BiliAutoSubController {
 
   private handleVideoChanged(
     newVideoKey: string,
-    refs: BilibiliPlayerRefs | null
+    _refs: BilibiliPlayerRefs | null
   ): void {
     const oldVideoKey = this.videoKey;
     this.videoKey = newVideoKey;
@@ -297,10 +317,7 @@ class BiliAutoSubController {
       translationDownloadNeeded: null,
       errorMessage: undefined,
     });
-
-    if (refs) {
-      this.handlePlayerUpdate(refs);
-    }
+    // Note: BilibiliObserver invokes onPlayerUpdate(refs) right after onVideoChanged
   }
 
   private async activateSession(): Promise<void> {
@@ -536,12 +553,31 @@ class BiliAutoSubController {
     sourceLang: string,
     targetLang: string
   ): Promise<void> {
+    const chromeSrc = toChromeTranslatorCode(sourceLang);
+    const chromeTgt = toChromeTranslatorCode(targetLang);
     const res = await this.audioCoordinator.requestPageTranslatorPrepare(
-      sourceLang,
-      targetLang
+      chromeSrc,
+      chromeTgt
     );
     if (res.ok) {
-      this.updateStatus({ translationDownloadNeeded: null });
+      this.updateStatus({
+        phase: this.sessionActive ? 'running' : this.status.phase,
+        downloadKind: undefined,
+        downloadProgress: undefined,
+        downloadFile: undefined,
+        translationDownloadNeeded: null,
+        errorMessage: undefined,
+      });
+      if (this.offscreenReady) {
+        chrome.runtime
+          .sendMessage({
+            type: 'CHROME_TRANSLATION_PACK_READY',
+            target: 'offscreen',
+            sourceLang,
+            targetLang,
+          } satisfies RuntimeMessage)
+          .catch(() => {});
+      }
       const resolvedTarget = resolveTargetLanguage(
         this.settings.targetLanguage,
         this.browserLanguage
@@ -565,7 +601,8 @@ class BiliAutoSubController {
         if (!this.sessionActive && message.status.phase !== 'downloading') {
           return false;
         }
-        this.updateStatus(message.status);
+        // Background SW already recorded this push; update local UI without echoing a heartbeat back
+        this.updateStatus(message.status, false);
         return false;
       }
 
@@ -630,13 +667,18 @@ class BiliAutoSubController {
     }
   }
 
-  private updateStatus(patch: Partial<EngineStatus>): void {
+  private updateStatus(
+    patch: Partial<EngineStatus>,
+    notifyBackground = true
+  ): void {
     this.status = {
       ...this.status,
       ...patch,
     };
     this.syncUiAndOverlay();
-    this.sendHeartbeat();
+    if (notifyBackground) {
+      this.sendHeartbeat();
+    }
   }
 
   private syncUiAndOverlay(): void {

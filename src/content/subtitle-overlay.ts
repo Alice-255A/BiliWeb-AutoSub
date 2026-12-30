@@ -118,7 +118,10 @@ export class SubtitleOverlay {
         0,
         Math.min(100, Math.round(status.downloadProgress ?? 0))
       );
-      this.toastEl.textContent = `正在下载本地语音模型 ${pct}%`;
+      this.toastEl.textContent =
+        status.downloadKind === 'translation'
+          ? `正在下载本地翻译模型 ${pct}%`
+          : `正在下载本地语音模型 ${pct}%`;
       this.toastEl.hidden = false;
       return;
     }

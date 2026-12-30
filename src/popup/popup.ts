@@ -57,7 +57,8 @@ function populateSelects(browserLanguage: string): void {
   for (const model of ASR_MODEL_CATALOG) {
     const opt = document.createElement('option');
     opt.value = model.id;
-    opt.textContent = `${model.label} ~${model.approxSizeMb}MB`;
+    const shortName = model.label.replace(/\s*\([^)]*\)/, '');
+    opt.textContent = `${shortName} (~${model.approxSizeMb}MB)`;
     elSelectModel.appendChild(opt);
   }
 }

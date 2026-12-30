@@ -23,6 +23,7 @@
 }
 
 /* Active AutoSub indicator on native or synthetic subtitle button */
+.bili-autosub-btn-active .bpx-player-ctrl-subtitle-result,
 .bili-autosub-btn-active .bpx-player-ctrl-btn-icon,
 .bili-autosub-btn-active .bpx-common-svg-icon,
 .bili-autosub-btn-active .bpx-common-svg-icon svg,
@@ -32,13 +33,15 @@
 }
 
 /* Scenario C: Synthetic button matching Bilibili .bpx-player-ctrl-subtitle */
+.bpx-player-ctrl-btn.bpx-player-ctrl-subtitle.bili-autosub-synthetic,
 .bili-autosub-synthetic {
   position: relative;
-  display: inline-flex;
+  display: inline-flex !important;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 22px;
+  width: 36px !important;
+  min-width: 36px !important;
+  height: 22px !important;
   color: rgba(255, 255, 255, 0.85);
   cursor: pointer;
   user-select: none;
@@ -103,7 +106,18 @@
 }
 
 /* Prevent native Bilibili subtitle menu wrappers from collapsing width below our panel */
-.bpx-player-ctrl-subtitle-box:has(.bili-autosub-panel),
+.bpx-player-ctrl-subtitle-box:has(.bili-autosub-panel) {
+  left: 50% !important;
+  right: auto !important;
+  transform: translateX(calc(-50% + var(--bili-autosub-menu-shift-x, 0px))) !important;
+  width: max-content !important;
+  min-width: 272px !important;
+  max-width: min(340px, 92vw) !important;
+  height: auto !important;
+  overflow: visible !important;
+  box-sizing: border-box !important;
+}
+
 .bpx-player-ctrl-subtitle-menu:has(.bili-autosub-panel) {
   width: max-content !important;
   min-width: 272px !important;
@@ -112,6 +126,57 @@
   height: auto !important;
   overflow: visible !important;
   box-sizing: border-box !important;
+}
+
+/* Real Bilibili bui-panel subtitle menus use flex-direction: row by default;
+   stack native .bui-area above our full-width 272px panel so nothing clips horizontally. */
+.bpx-player-ctrl-subtitle-menu:has(> .bili-autosub-panel) {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  width: 272px !important;
+  min-width: 272px !important;
+  max-width: min(340px, 92vw) !important;
+  height: auto !important;
+  max-height: min(520px, 76vh) !important;
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
+  overscroll-behavior: contain;
+  border-radius: 6px;
+}
+
+.bpx-player-ctrl-subtitle-box:has(.bili-autosub-panel) > .bpx-player-ctrl-subtitle-menu:has(> .bili-autosub-panel) {
+  position: relative !important;
+  left: auto !important;
+  right: auto !important;
+  transform: none !important;
+}
+
+.bpx-player-ctrl-subtitle-menu:has(> .bili-autosub-panel) > .bui-area {
+  flex: 0 0 auto !important;
+  width: 100% !important;
+  height: auto !important;
+  display: flex !important;
+  justify-content: center !important;
+  overflow: hidden !important;
+}
+
+.bpx-player-ctrl-subtitle-menu:has(> .bili-autosub-panel) > .bui-area > .bui-panel-wrap {
+  max-width: 100% !important;
+  overflow: hidden !important;
+}
+
+.bpx-player-ctrl-subtitle-menu:has(> .bili-autosub-panel)::-webkit-scrollbar {
+  width: 5px;
+}
+
+.bpx-player-ctrl-subtitle-menu:has(> .bili-autosub-panel)::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+  border-radius: 3px;
+}
+
+.bpx-player-ctrl-subtitle-menu:has(> .bili-autosub-panel)::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 .bili-autosub-synthetic .bpx-player-ctrl-subtitle-menu-content,

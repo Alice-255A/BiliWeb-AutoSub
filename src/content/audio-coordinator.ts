@@ -111,7 +111,10 @@ export class AudioCoordinator {
     const videoChanged = this.video !== video;
     this.video = video;
 
-    if (videoKey !== this.videoKey) {
+    if (!this.videoKey) {
+      // First attachment on initial page load: keep any MSE segments already buffered by main-hook
+      this.videoKey = videoKey;
+    } else if (videoKey !== this.videoKey) {
       this.resetForVideo(videoKey);
     } else if (videoChanged && this.streamRunning) {
       this.stopStreamCapture();
@@ -227,6 +230,18 @@ export class AudioCoordinator {
       });
       this.startMseFallbackMonitor();
     }
+  }
+
+  replayBufferedMse(): void {
+    if (this.destroyed || !this.active || this.captureMode === 'stream') return;
+    this.seenMseKeys.clear();
+    this.postToMain({
+      source: BILI_AUTOSUB_BRIDGE_SOURCE,
+      direction: 'content-to-main',
+      type: 'SET_CAPTURE_ACTIVE',
+      active: true,
+      flushBuffered: true,
+    });
   }
 
   handleSeek(currentTimeSec: number): void {

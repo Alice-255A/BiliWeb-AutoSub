@@ -240,6 +240,23 @@ describe('LocalTranslationCoordinator', () => {
     expect(bridgeRes.translatedText).toBe('桥接译文');
     expect(bridgeRes.downloadNeeded).toBeNull();
     expect(createNllbUnused).not.toHaveBeenCalled();
+    // Page bridge must receive Chrome Translator BCP-47 tag ('zh', not 'zh-Hans')
+    expect(pageBridgeSuccess).toHaveBeenCalledWith({
+      tabId: 42,
+      sourceLang: 'en',
+      targetLang: 'zh',
+      text: 'Hello from bridge',
+    });
+    // Synchronous cache peek returns the cached translation
+    expect(
+      bridgeCoordinator.getCachedTranslation('en', 'zh-Hans', 'Hello from bridge')
+    ).toEqual({
+      translatedText: '桥接译文',
+      engine: 'chrome-builtin',
+    });
+    expect(await bridgeCoordinator.checkChromeAvailability('en', 'zh-Hans')).toBe(
+      'downloadable'
+    );
 
     // Case B: Page bridge unavailable -> auto mode seamlessly falls back to NLLB AND reports downloadNeeded
     const nllbTranslate = vi.fn(async () => '本地NLLB译文');

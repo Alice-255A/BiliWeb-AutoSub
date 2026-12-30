@@ -82,6 +82,7 @@ interface BufferedSegment {
 interface AudioBufferState {
   id: number;
   mimeType: string;
+  createdAt: number;
   pendingFtyp: Uint8Array | null;
   initSegment: Uint8Array | null;
   initInfo: InitSegmentInfo | null;
@@ -122,14 +123,31 @@ function cloneBufferSource(data: BufferSource): Uint8Array | null {
   return null;
 }
 
-function toTransferableArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+function normalizeChromeTranslatorLang(raw: string): string {
+  const cleaned = (raw || '').trim().replace(/_/g, '-');
+  const lower = cleaned.toLowerCase();
   if (
-    bytes.byteOffset === 0 &&
-    bytes.byteLength === bytes.buffer.byteLength &&
-    bytes.buffer instanceof ArrayBuffer
+    lower === 'zh' ||
+    lower === 'zh-hans' ||
+    lower.startsWith('zh-cn') ||
+    lower.startsWith('zh-sg') ||
+    lower.includes('hans')
   ) {
-    return bytes.buffer;
+    return 'zh';
   }
+  if (
+    lower === 'zh-hant' ||
+    lower.startsWith('zh-tw') ||
+    lower.startsWith('zh-hk') ||
+    lower.startsWith('zh-mo') ||
+    lower.includes('hant')
+  ) {
+    return 'zh-Hant';
+  }
+  return cleaned;
+}
+
+function toClonedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return copy.buffer;
@@ -179,7 +197,8 @@ function initMainHook(): void {
   }
 
   function emitAudioSegment(seg: BufferedSegment): void {
-    const fmp4Buffer = toTransferableArrayBuffer(seg.data);
+    // Always clone so the retained ringBuffer copy stays intact for late enable / model switch
+    const fmp4Buffer = toClonedArrayBuffer(seg.data);
     postToContent(
       {
         source: BILI_AUTOSUB_BRIDGE_SOURCE,
@@ -218,13 +237,25 @@ function initMainHook(): void {
   }
 
   function flushAllRingBuffers(): void {
-    for (const state of trackedStates) {
+    // Prefer the most recently created audio SourceBuffer that has buffered segments
+    for (let i = trackedStates.length - 1; i >= 0; i--) {
+      const state = trackedStates[i];
       if (state.ringBuffer.length === 0) continue;
-      const queued = state.ringBuffer.splice(0, state.ringBuffer.length);
-      state.totalBufferedBytes = 0;
-      for (const seg of queued) {
+      for (const seg of state.ringBuffer) {
         emitAudioSegment(seg);
       }
+      return;
+    }
+  }
+
+  function clearStaleRingBuffers(maxAgeMs = 0): void {
+    const now = Date.now();
+    for (const state of trackedStates) {
+      if (maxAgeMs > 0 && now - state.createdAt < maxAgeMs) {
+        continue;
+      }
+      state.ringBuffer.length = 0;
+      state.totalBufferedBytes = 0;
     }
   }
 
@@ -289,10 +320,57 @@ function initMainHook(): void {
       byteLength: standaloneBytes.byteLength,
     };
 
+    // Always retain bounded ring buffer copy so late-enable or model switching can replay immediately
+    enqueueRingSegment(state, seg);
     if (captureActive) {
       emitAudioSegment(seg);
-    } else {
-      enqueueRingSegment(state, seg);
+    }
+  }
+
+  // Hook history.pushState / replaceState so SPA video switches notify content-ui immediately
+  // and evict old video MSE buffers BEFORE the new video appends its audio SourceBuffer.
+  let lastKnownHref = location.href;
+  const notifyIfHrefChanged = (): void => {
+    const nextHref = location.href;
+    if (nextHref === lastKnownHref) return;
+    lastKnownHref = nextHref;
+    clearStaleRingBuffers(0);
+    postToContent({
+      source: BILI_AUTOSUB_BRIDGE_SOURCE,
+      direction: 'main-to-content',
+      type: 'URL_CHANGED',
+      href: nextHref,
+    });
+  };
+
+  if (typeof history !== 'undefined') {
+    const origPushState = history.pushState;
+    const origReplaceState = history.replaceState;
+    if (typeof origPushState === 'function') {
+      history.pushState = function patchedPushState(
+        this: History,
+        ...args: Parameters<History['pushState']>
+      ): void {
+        origPushState.apply(this, args);
+        try {
+          notifyIfHrefChanged();
+        } catch {
+          // Never interfere with Bilibili SPA routing
+        }
+      };
+    }
+    if (typeof origReplaceState === 'function') {
+      history.replaceState = function patchedReplaceState(
+        this: History,
+        ...args: Parameters<History['replaceState']>
+      ): void {
+        origReplaceState.apply(this, args);
+        try {
+          notifyIfHrefChanged();
+        } catch {
+          // Never interfere with Bilibili SPA routing
+        }
+      };
     }
   }
 
@@ -319,6 +397,7 @@ function initMainHook(): void {
           const state: AudioBufferState = {
             id: ++stateIdSeq,
             mimeType,
+            createdAt: Date.now(),
             pendingFtyp: null,
             initSegment: null,
             initInfo: null,
@@ -404,7 +483,9 @@ function initMainHook(): void {
     targetLang: string,
     requestId: string
   ): Promise<ChromeTranslatorInstance> {
-    const cacheKey = `${sourceLang}->${targetLang}`;
+    const src = normalizeChromeTranslatorLang(sourceLang);
+    const tgt = normalizeChromeTranslatorLang(targetLang);
+    const cacheKey = `${src}->${tgt}`;
     const existing = translatorCache.get(cacheKey);
     if (existing) return existing;
 
@@ -418,8 +499,8 @@ function initMainHook(): void {
 
     const createPromise = api
       .create({
-        sourceLanguage: sourceLang,
-        targetLanguage: targetLang,
+        sourceLanguage: src,
+        targetLanguage: tgt,
         monitor(monitor: ChromeDownloadMonitor) {
           try {
             monitor.addEventListener('downloadprogress', (e) => {
@@ -477,10 +558,12 @@ function initMainHook(): void {
       return;
     }
 
+    const src = normalizeChromeTranslatorLang(sourceLang);
+    const tgt = normalizeChromeTranslatorLang(targetLang);
     try {
       const raw = await api.availability({
-        sourceLanguage: sourceLang,
-        targetLanguage: targetLang,
+        sourceLanguage: src,
+        targetLanguage: tgt,
       });
       postToContent({
         source: BILI_AUTOSUB_BRIDGE_SOURCE,
@@ -522,10 +605,12 @@ function initMainHook(): void {
       return;
     }
 
+    const src = normalizeChromeTranslatorLang(sourceLang);
+    const tgt = normalizeChromeTranslatorLang(targetLang);
     try {
       const rawAvail = await api.availability({
-        sourceLanguage: sourceLang,
-        targetLanguage: targetLang,
+        sourceLanguage: src,
+        targetLanguage: tgt,
       });
       const avail = normalizeAvailability(rawAvail);
       if (avail === 'unavailable') {
@@ -536,12 +621,12 @@ function initMainHook(): void {
           requestId,
           ok: false,
           availability: 'unavailable',
-          error: `Language pair ${sourceLang}->${targetLang} is unavailable`,
+          error: `Language pair ${src}->${tgt} is unavailable`,
         });
         return;
       }
 
-      await getOrCreateTranslator(sourceLang, targetLang, requestId);
+      await getOrCreateTranslator(src, tgt, requestId);
       postToContent({
         source: BILI_AUTOSUB_BRIDGE_SOURCE,
         direction: 'main-to-content',
@@ -569,12 +654,62 @@ function initMainHook(): void {
     targetLang: string,
     text: string
   ): Promise<void> {
+    const api = getTranslatorApi();
+    if (!api) {
+      postToContent({
+        source: BILI_AUTOSUB_BRIDGE_SOURCE,
+        direction: 'main-to-content',
+        type: 'PAGE_TRANSLATOR_RESULT',
+        requestId,
+        ok: false,
+        availability: 'unavailable',
+        error: 'Chrome Built-in Translator API is unavailable',
+      });
+      return;
+    }
+
+    const src = normalizeChromeTranslatorLang(sourceLang);
+    const tgt = normalizeChromeTranslatorLang(targetLang);
+    const cacheKey = `${src}->${tgt}`;
+
     try {
-      const translator = await getOrCreateTranslator(
-        sourceLang,
-        targetLang,
-        requestId
-      );
+      if (!translatorCache.has(cacheKey)) {
+        const rawAvail = await api.availability({
+          sourceLanguage: src,
+          targetLanguage: tgt,
+        });
+        const avail = normalizeAvailability(rawAvail);
+        if (avail === 'unavailable') {
+          postToContent({
+            source: BILI_AUTOSUB_BRIDGE_SOURCE,
+            direction: 'main-to-content',
+            type: 'PAGE_TRANSLATOR_RESULT',
+            requestId,
+            ok: false,
+            availability: 'unavailable',
+            error: `Language pair ${src}->${tgt} is unavailable`,
+          });
+          return;
+        }
+        const hasGesture = Boolean(
+          (navigator as unknown as { userActivation?: { isActive?: boolean } })
+            .userActivation?.isActive
+        );
+        if ((avail === 'downloadable' || avail === 'downloading') && !hasGesture) {
+          postToContent({
+            source: BILI_AUTOSUB_BRIDGE_SOURCE,
+            direction: 'main-to-content',
+            type: 'PAGE_TRANSLATOR_RESULT',
+            requestId,
+            ok: false,
+            availability: avail,
+            error: 'User activation required to download Chrome translation pack',
+          });
+          return;
+        }
+      }
+
+      const translator = await getOrCreateTranslator(src, tgt, requestId);
       const translatedText = await translator.translate(text);
       postToContent({
         source: BILI_AUTOSUB_BRIDGE_SOURCE,
@@ -582,6 +717,7 @@ function initMainHook(): void {
         type: 'PAGE_TRANSLATOR_RESULT',
         requestId,
         ok: true,
+        availability: 'available',
         translatedText,
       });
     } catch (err) {
@@ -688,10 +824,8 @@ function initMainHook(): void {
       }
 
       case 'RESET_CAPTURE_BUFFERS': {
-        for (const state of trackedStates) {
-          state.ringBuffer.length = 0;
-          state.totalBufferedBytes = 0;
-        }
+        // Only clear older buffers; preserve any brand-new SourceBuffer created during SPA navigation
+        clearStaleRingBuffers(1200);
         break;
       }
 

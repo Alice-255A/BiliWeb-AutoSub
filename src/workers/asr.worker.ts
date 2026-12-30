@@ -109,6 +109,45 @@ const MAX_WHISPER_WINDOW_SEC = 29;
 const MAX_WHISPER_WINDOW_SAMPLES = SAMPLE_RATE * MAX_WHISPER_WINDOW_SEC;
 const OPFS_LOCAL_PREFIX = 'opfs-local/';
 const ORIGINAL_FETCH = globalThis.fetch.bind(globalThis);
+const FETCH_HEADER_TIMEOUT_MS = 15000;
+
+function createHeaderTimeoutFetch(timeoutMs = FETCH_HEADER_TIMEOUT_MS): typeof fetch {
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const controller = new AbortController();
+    const externalSignal = init?.signal;
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    const timer = setTimeout(() => {
+      controller.abort();
+    }, timeoutMs);
+
+    try {
+      const response = await ORIGINAL_FETCH(input, {
+        ...init,
+        signal: controller.signal,
+      });
+      // Headers received — clear timeout so large ONNX body streaming never gets aborted
+      clearTimeout(timer);
+      return response;
+    } catch (err) {
+      clearTimeout(timer);
+      throw err;
+    } finally {
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  };
+}
+
+const TIMED_FETCH = createHeaderTimeoutFetch();
 
 let savedOrtBaseUrl = '';
 let loadedModelId: AsrModelId | null = null;
@@ -276,7 +315,7 @@ function applyModelHostEnv(
   env.useBrowserCache = true;
   env.allowLocalModels = false;
   env.allowRemoteModels = true;
-  env.fetch = ORIGINAL_FETCH;
+  env.fetch = TIMED_FETCH;
   if (remoteHostUrl) {
     env.remoteHost = remoteHostUrl;
   }
@@ -296,41 +335,87 @@ async function isWebGpuAdapterAvailable(): Promise<boolean> {
 }
 
 function createProgressEmitter(requestId: string | undefined, modelId: string) {
+  const fileTotals = new Map<string, { loaded: number; total: number }>();
   let lastPercent = -1;
   let lastStatus = '';
-  let lastFile = '';
+  let lastEmitAt = 0;
 
   return (info: ProgressInfo): void => {
     const status = info.status;
     const file = 'file' in info ? info.file : undefined;
-    let progress = 0;
+    const now = Date.now();
 
-    if (status === 'progress' || status === 'progress_total') {
-      progress = Math.max(0, Math.min(100, Math.round(info.progress ?? 0)));
-    } else if (status === 'done' || status === 'ready') {
-      progress = 100;
-    }
-
-    if (
-      status === lastStatus &&
-      progress === lastPercent &&
-      (file ?? '') === lastFile
-    ) {
+    if (status === 'ready') {
+      lastStatus = 'ready';
+      lastPercent = 100;
+      lastEmitAt = now;
+      self.postMessage({
+        type: 'PROGRESS',
+        requestId,
+        modelId,
+        file,
+        progress: 100,
+        status: 'ready',
+      } satisfies AsrWorkerResponse);
       return;
     }
+
+    if (file) {
+      const prev = fileTotals.get(file) ?? { loaded: 0, total: 0 };
+      if (status === 'progress' && 'loaded' in info && 'total' in info) {
+        const loaded = typeof info.loaded === 'number' ? info.loaded : prev.loaded;
+        const total = typeof info.total === 'number' && info.total > 0 ? info.total : prev.total;
+        fileTotals.set(file, { loaded, total });
+      } else if (status === 'done') {
+        const total = prev.total > 0 ? prev.total : Math.max(1, prev.loaded);
+        fileTotals.set(file, { loaded: total, total });
+      }
+    }
+
+    let progress = lastPercent >= 0 ? lastPercent : 0;
+    if (status === 'progress_total' && 'progress' in info && typeof info.progress === 'number') {
+      progress = Math.max(0, Math.min(100, Math.round(info.progress)));
+    } else {
+      let sumLoaded = 0;
+      let sumTotal = 0;
+      for (const entry of fileTotals.values()) {
+        if (entry.total > 0) {
+          sumLoaded += Math.min(entry.loaded, entry.total);
+          sumTotal += entry.total;
+        }
+      }
+      if (sumTotal > 0) {
+        progress = Math.max(0, Math.min(100, Math.round((sumLoaded / sumTotal) * 100)));
+      } else if (status === 'progress' && 'progress' in info && typeof info.progress === 'number') {
+        progress = Math.max(0, Math.min(100, Math.round(info.progress)));
+      }
+    }
+
+    // Keep overall download progress monotonic within a load pass
+    if (lastPercent >= 0 && progress < lastPercent) {
+      progress = lastPercent;
+    }
+
+    const isMajorTransition = lastStatus === '' || (status === 'done' && progress === 100);
+    if (!isMajorTransition && progress === lastPercent) {
+      return;
+    }
+    if (!isMajorTransition && now - lastEmitAt < 150) {
+      return;
+    }
+
     lastStatus = status;
     lastPercent = progress;
-    lastFile = file ?? '';
+    lastEmitAt = now;
 
-    const msg: AsrWorkerResponse = {
+    self.postMessage({
       type: 'PROGRESS',
       requestId,
       modelId,
       file,
       progress,
-      status,
-    };
-    self.postMessage(msg);
+      status: status === 'done' ? 'progress' : status,
+    } satisfies AsrWorkerResponse);
   };
 }
 
@@ -762,8 +847,8 @@ async function transcribeSingleWindow(
 
       const clampedStart = Math.max(0, Math.min(windowDuration, relStart ?? 0));
       const clampedEnd = Math.max(
-        clampedStart + 0.3,
-        Math.min(windowDuration + 0.5, relEnd ?? windowDuration)
+        Math.min(windowDuration, clampedStart + 0.3),
+        Math.min(windowDuration, relEnd ?? windowDuration)
       );
 
       const absStart = windowStartSec + clampedStart;

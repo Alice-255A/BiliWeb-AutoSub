@@ -1,3 +1,5 @@
+import { BILI_AUTOSUB_BRIDGE_SOURCE, type MainToContentMessage } from '../shared/types';
+
 export interface BilibiliPlayerRefs {
   container: HTMLElement;
   videoArea: HTMLElement;
@@ -139,6 +141,7 @@ export class BilibiliObserver {
 
   private lastVideoKey = '';
   private lastRefs: BilibiliPlayerRefs | null = null;
+  private lastNativeCtrlCount = -1;
 
   constructor(
     callbacks: BilibiliObserverCallbacks,
@@ -182,6 +185,7 @@ export class BilibiliObserver {
     if (typeof window !== 'undefined') {
       window.addEventListener('popstate', this.handleNavigation);
       window.addEventListener('hashchange', this.handleNavigation);
+      window.addEventListener('message', this.handleBridgeMessage);
       this.pollTimer = setInterval(this.handleNavigation, this.pollIntervalMs);
     }
   }
@@ -214,10 +218,25 @@ export class BilibiliObserver {
     if (typeof window !== 'undefined') {
       window.removeEventListener('popstate', this.handleNavigation);
       window.removeEventListener('hashchange', this.handleNavigation);
+      window.removeEventListener('message', this.handleBridgeMessage);
     }
 
     this.lastRefs = null;
   }
+
+  private readonly handleBridgeMessage = (event: MessageEvent): void => {
+    if (this.destroyed || event.source !== window) return;
+    const msg = event.data as MainToContentMessage | null | undefined;
+    if (
+      msg &&
+      typeof msg === 'object' &&
+      msg.source === BILI_AUTOSUB_BRIDGE_SOURCE &&
+      msg.direction === 'main-to-content' &&
+      msg.type === 'URL_CHANGED'
+    ) {
+      this.handleNavigation();
+    }
+  };
 
   private readonly handleNavigation = (): void => {
     if (this.destroyed) return;
@@ -302,7 +321,15 @@ export class BilibiliObserver {
 
     if (!refs) {
       this.lastRefs = null;
+      this.lastNativeCtrlCount = -1;
       return null;
+    }
+
+    let nativeCtrlCount = 0;
+    for (const child of Array.from(refs.controlBarRight.children)) {
+      if (!child.classList.contains('bili-autosub-synthetic')) {
+        nativeCtrlCount++;
+      }
     }
 
     const prev = this.lastRefs;
@@ -314,10 +341,12 @@ export class BilibiliObserver {
       prev.nativeSubtitleBtn !== refs.nativeSubtitleBtn ||
       prev.video !== refs.video ||
       prev.videoKey !== refs.videoKey ||
-      prev.hasNativeSubtitle !== refs.hasNativeSubtitle;
+      prev.hasNativeSubtitle !== refs.hasNativeSubtitle ||
+      this.lastNativeCtrlCount !== nativeCtrlCount;
 
     this.lastVideoKey = currentKey;
     this.lastRefs = refs;
+    this.lastNativeCtrlCount = nativeCtrlCount;
 
     if (refsChanged) {
       this.callbacks.onPlayerUpdate?.(refs);

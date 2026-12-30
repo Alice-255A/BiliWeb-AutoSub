@@ -79,5 +79,10 @@ describe('languages utilities', () => {
     expect(
       stabilizeDetectedLanguage('en', 'Welcome back to our channel everyone', jaHistory)
     ).toBe('en');
+
+    // Short pure Chinese phrases must NEVER be reverted to English even after English history
+    const enHistory = ['en', 'en', 'en'];
+    expect(stabilizeDetectedLanguage('en', '大家好', enHistory)).toBe('zh-Hans');
+    expect(stabilizeDetectedLanguage('ko', '眼神可以活', enHistory)).toBe('zh-Hans');
   });
 });

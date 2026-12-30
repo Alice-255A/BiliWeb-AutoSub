@@ -198,6 +198,8 @@ function renderNllbCacheStatus(): void {
   const entry = cacheEntries.get(NLLB_TRANSLATION_MODEL_ID);
   if (entry?.cached) {
     elNllbCacheStatus.textContent = `已缓存 (${entry.fileCount} 文件, ${formatBytes(entry.totalBytes)}, ${entry.source === 'opfs' ? '本地 OPFS' : '浏览器缓存'})`;
+  } else if (entry && entry.fileCount > 0) {
+    elNllbCacheStatus.textContent = `下载未完成 (${entry.fileCount} 文件, ${formatBytes(entry.totalBytes)}，缺少模型权重，可重新预下载或清空缓存)`;
   } else {
     elNllbCacheStatus.textContent = '未下载（仅在 Chrome 内置翻译不可用或手动指定时才需下载）';
   }
@@ -214,7 +216,9 @@ function renderModelCatalog(): void {
 
     const cacheLabel = cache?.cached
       ? `已本地缓存 (${formatBytes(cache.totalBytes)}${cache.source === 'opfs' ? ' · OPFS' : ''})`
-      : `约 ${item.approxSizeMb} MB · 未缓存`;
+      : cache && cache.fileCount > 0
+        ? `下载未完成 (${formatBytes(cache.totalBytes)} · 缺少权重)`
+        : `约 ${item.approxSizeMb} MB · 未缓存`;
 
     card.innerHTML = `
       <div class="model-card-top">
@@ -251,7 +255,7 @@ function renderModelCatalog(): void {
     actions.appendChild(btnUse);
     actions.appendChild(btnPreload);
 
-    if (cache?.cached) {
+    if (cache?.cached || (cache && cache.fileCount > 0)) {
       const btnDel = document.createElement('button');
       btnDel.type = 'button';
       btnDel.className = 'btn btn-danger btn-sm';

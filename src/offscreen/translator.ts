@@ -372,6 +372,41 @@ export class LocalTranslationCoordinator {
     return this.nllbBackend;
   }
 
+  getCachedTranslation(
+    sourceLang: string,
+    targetLang: string,
+    text: string
+  ): CachedTranslationEntry | undefined {
+    const trimmed = text.trim();
+    if (!trimmed) return undefined;
+    const src = normalizeLanguageCode(sourceLang);
+    const tgt = normalizeLanguageCode(targetLang);
+    return this.cache.get(this.makeCacheKey(src, tgt, trimmed));
+  }
+
+  async checkChromeAvailability(
+    sourceLang: string,
+    targetLang: string
+  ): Promise<ChromeTranslatorAvailability> {
+    const chromeApi = this.getChromeTranslator();
+    if (!chromeApi) return 'unavailable';
+    const src = normalizeLanguageCode(sourceLang);
+    const tgt = normalizeLanguageCode(targetLang);
+    if (src === 'unknown' || tgt === 'unknown' || src === tgt) {
+      return 'unavailable';
+    }
+    try {
+      const chromeSrc = toChromeTranslatorCode(src);
+      const chromeTgt = toChromeTranslatorCode(tgt);
+      return await chromeApi.availability({
+        sourceLanguage: chromeSrc,
+        targetLanguage: chromeTgt,
+      });
+    } catch {
+      return 'unavailable';
+    }
+  }
+
   async preloadNllb(settings: ExtensionSettings): Promise<void> {
     const backend = this.getOrCreateNllbBackend();
     if (!backend?.preload) {
@@ -451,8 +486,8 @@ export class LocalTranslationCoordinator {
               try {
                 const bridgeRes = await this.pageBridgeTranslate({
                   tabId: req.tabId,
-                  sourceLang: src,
-                  targetLang: tgt,
+                  sourceLang: chromeSrc,
+                  targetLang: chromeTgt,
                   text: trimmed,
                 });
                 if (bridgeRes.ok && bridgeRes.translatedText?.trim()) {
@@ -517,8 +552,8 @@ export class LocalTranslationCoordinator {
           try {
             const bridgeRes = await this.pageBridgeTranslate({
               tabId: req.tabId,
-              sourceLang: src,
-              targetLang: tgt,
+              sourceLang: chromeSrc,
+              targetLang: chromeTgt,
               text: trimmed,
             });
             if (bridgeRes.ok && bridgeRes.translatedText?.trim()) {

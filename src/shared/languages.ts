@@ -403,12 +403,17 @@ export function stabilizeDetectedLanguage(
 
   let candidate = whisperNorm;
 
-  // Script overrides clear contradictions (e.g., Kana text labeled as Chinese)
+  // Script overrides clear contradictions (e.g., Kana or pure Han text labeled as English/Korean)
   if (scriptHint === 'ja') {
     candidate = 'ja';
   } else if (scriptHint === 'ko') {
     candidate = 'ko';
-  } else if (scriptHint === 'zh-Hans' && (candidate === 'unknown' || candidate === 'en')) {
+  } else if (
+    scriptHint === 'zh-Hans' &&
+    candidate !== 'zh-Hans' &&
+    candidate !== 'zh-Hant' &&
+    candidate !== 'ja'
+  ) {
     candidate = 'zh-Hans';
   } else if (scriptHint === 'th') {
     candidate = 'th';
@@ -430,8 +435,10 @@ export function stabilizeDetectedLanguage(
   }
 
   // For very short utterances (< 6 non-space chars), resist single-chunk flip
+  // unless the recognized text carries an unambiguous non-Latin script (e.g. Hanzi/Kana/Hangul).
   const compactLen = text.replace(/\s+/g, '').length;
-  if (compactLen < 6 && history.length >= 2) {
+  const hasDistinctNonLatinScript = Boolean(scriptHint && scriptHint !== 'latin');
+  if (compactLen < 6 && history.length >= 2 && !hasDistinctNonLatinScript) {
     const counts = new Map<string, number>();
     for (const lang of history.slice(-maxWindow)) {
       counts.set(lang, (counts.get(lang) ?? 0) + 1);
@@ -444,7 +451,7 @@ export function stabilizeDetectedLanguage(
         dominantCount = count;
       }
     }
-    if (dominantCount >= 2 && dominant !== candidate && scriptHint !== 'ja' && scriptHint !== 'ko') {
+    if (dominantCount >= 2 && dominant !== candidate) {
       return dominant;
     }
   }

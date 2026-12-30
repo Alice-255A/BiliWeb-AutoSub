@@ -217,6 +217,22 @@ describe('extractBilibiliVideoKey & BilibiliObserver', () => {
     const rescanned = observer.scanNow();
     expect(rescanned?.hasNativeSubtitle).toBe(false);
 
+    // Verify instant SPA navigation via URL_CHANGED bridge message without waiting for poll timer
+    currentUrl = 'https://www.bilibili.com/video/BV1instant?p=1';
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'bili-autosub-bridge',
+          direction: 'main-to-content',
+          type: 'URL_CHANGED',
+          href: currentUrl,
+        },
+      })
+    );
+    expect(onVideoChanged).toHaveBeenCalledTimes(2);
+    expect(onVideoChanged.mock.calls[1][0]).toBe('video:BV1instant:p1');
+
     observer.destroy();
   });
 });
@@ -539,10 +555,17 @@ describe('SubtitleUIAdapter', () => {
 
     adapter.update(
       mergeSettings({ ...baseSettings, enabled: true }),
-      { phase: 'downloading', downloadProgress: 48 },
+      { phase: 'downloading', downloadKind: 'asr', downloadProgress: 48 },
       'zh-CN'
     );
     expect(statusBadge.textContent).toBe('下载模型 48%');
+
+    adapter.update(
+      mergeSettings({ ...baseSettings, enabled: true }),
+      { phase: 'downloading', downloadKind: 'translation', downloadProgress: 64 },
+      'zh-CN'
+    );
+    expect(statusBadge.textContent).toBe('下载翻译 64%');
 
     // Interacting with controls inside panel NEVER propagates clicks to Bilibili player container
     expect(containerClickSpy).not.toHaveBeenCalled();
@@ -599,6 +622,28 @@ describe('SubtitleUIAdapter', () => {
     // 400 - 8 (margin) - 442 = -50px shift left to keep menu completely inside player
     expect(menu.style.getPropertyValue('--bili-autosub-menu-shift-x')).toBe('-50px');
   });
+
+  it('repositions synthetic CC button before volume control when Bilibili appends volume after initial mount', () => {
+    const dom = buildMockBilibiliPlayer({
+      nativeMode: 'absent',
+      videoKey: 'video:BV1latevol:p1',
+    });
+    // Remove volume & full initially so synthetic button prepends before quality
+    const volumeBtn = dom.controlBarRight.querySelector('.bpx-player-ctrl-volume')!;
+    const fullBtn = dom.controlBarRight.querySelector('.bpx-player-ctrl-full')!;
+    volumeBtn.remove();
+    fullBtn.remove();
+
+    adapter.mount(dom.refs, baseSettings, idleStatus, 'zh-CN');
+    const syntheticBtn = dom.controlBarRight.querySelector('.bili-autosub-synthetic')!;
+    expect(dom.controlBarRight.firstElementChild).toBe(syntheticBtn);
+
+    // Bilibili later inserts volume & full -> update() / mount() repositions syntheticBtn right before volume
+    dom.controlBarRight.appendChild(volumeBtn);
+    dom.controlBarRight.appendChild(fullBtn);
+    adapter.mount(dom.refs, baseSettings, idleStatus, 'zh-CN');
+    expect(syntheticBtn.nextElementSibling).toBe(volumeBtn);
+  });
 });
 
 describe('SubtitleOverlay', () => {
@@ -618,9 +663,15 @@ describe('SubtitleOverlay', () => {
     expect(overlayEl.style.getPropertyValue('--bili-autosub-bottom-offset')).toBe('64px');
 
     const toastEl = overlayEl.querySelector<HTMLElement>('.bili-autosub-toast')!;
-    overlay.renderStatusToast({ phase: 'downloading', downloadProgress: 52 });
+    overlay.renderStatusToast({ phase: 'downloading', downloadKind: 'asr', downloadProgress: 52 });
     expect(toastEl.hidden).toBe(false);
+    expect(toastEl.textContent).toContain('语音模型');
     expect(toastEl.textContent).toContain('52%');
+
+    overlay.renderStatusToast({ phase: 'downloading', downloadKind: 'translation', downloadProgress: 35 });
+    expect(toastEl.hidden).toBe(false);
+    expect(toastEl.textContent).toContain('翻译模型');
+    expect(toastEl.textContent).toContain('35%');
 
     overlay.renderStatusToast({ phase: 'error', errorMessage: 'WebGPU unavailable' });
     expect(toastEl.hidden).toBe(false);
