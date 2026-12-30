@@ -5,6 +5,7 @@ export type AsrModelId =
   | 'onnx-community/whisper-large-v3-turbo';
 
 export type AsrBackendPref = 'auto' | 'webgpu' | 'wasm';
+export type AsrPrecisionPref = 'auto' | 'fp16' | 'fp16-q4' | 'q4' | 'fp32-q4' | 'q8';
 export type TranslationEnginePref = 'auto' | 'chrome-builtin' | 'local-nllb';
 export type TranslationEngineUsed = 'chrome-builtin' | 'local-nllb' | 'none';
 export type SubtitleDisplayMode = 'bilingual' | 'translated' | 'original';
@@ -22,6 +23,7 @@ export interface ExtensionSettings {
   autoStartWhenNoNativeSubtitle: boolean;
   asrModelId: AsrModelId;
   asrBackend: AsrBackendPref;
+  asrPrecision: AsrPrecisionPref;
   sourceLanguage: string; // 'auto' or canonical BCP-47
   translationEnabled: boolean;
   targetLanguage: string; // 'auto' (browser UI language) or canonical BCP-47
@@ -57,6 +59,7 @@ export type EnginePhase =
 export interface EngineStatus {
   phase: EnginePhase;
   backend?: 'webgpu' | 'wasm';
+  asrDtypeLabel?: string;
   asrModelId?: AsrModelId;
   downloadKind?: 'asr' | 'translation';
   downloadProgress?: number; // 0..100
@@ -114,8 +117,8 @@ export const ASR_MODEL_CATALOG: readonly ModelCatalogItem[] = [
   {
     id: 'onnx-community/whisper-large-v3-turbo',
     label: 'Whisper Large V3 Turbo (旗舰)',
-    approxSizeMb: 680,
-    description: '最高识别精度，需要支持 WebGPU 的独立显卡与较大显存。',
+    approxSizeMb: 1530,
+    description: '最高识别精度；WebGPU 自动模式使用 FP16+Q4 (约 1.5 GB)，切换 Q4 精度可降至约 725 MB。',
     recommendedBackend: 'webgpu',
   },
 ] as const;

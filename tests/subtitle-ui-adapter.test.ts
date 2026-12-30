@@ -10,6 +10,11 @@ import {
   type SubtitleUICallbacks,
 } from '../src/content/subtitle-ui-adapter';
 import { SubtitleOverlay } from '../src/content/subtitle-overlay';
+import {
+  ASR_BACKEND_OPTIONS,
+  ASR_PRECISION_OPTIONS,
+  TRANSLATION_ENGINE_OPTIONS,
+} from '../src/shared/asr-precision';
 import { DEFAULT_SETTINGS, mergeSettings } from '../src/shared/settings';
 import {
   ASR_MODEL_CATALOG,
@@ -27,6 +32,9 @@ function createCallbacks(): SubtitleUICallbacks {
     onSelectDisplayMode: vi.fn(),
     onSelectSourceLanguage: vi.fn(),
     onSelectModel: vi.fn(),
+    onSelectPrecision: vi.fn(),
+    onSelectBackend: vi.fn(),
+    onSelectTranslationEngine: vi.fn(),
     onRequestTranslationPackDownload: vi.fn(),
     onExportSrt: vi.fn(),
     onOpenOptions: vi.fn(),
@@ -456,6 +464,15 @@ describe('SubtitleUIAdapter', () => {
     const modelSelect = panel.querySelector<HTMLSelectElement>(
       '[data-autosub-role="select-model"]'
     )!;
+    const precisionSelect = panel.querySelector<HTMLSelectElement>(
+      '[data-autosub-role="select-precision"]'
+    )!;
+    const backendSelect = panel.querySelector<HTMLSelectElement>(
+      '[data-autosub-role="select-backend"]'
+    )!;
+    const translationEngineSelect = panel.querySelector<HTMLSelectElement>(
+      '[data-autosub-role="select-translation-engine"]'
+    )!;
     const downloadBtn = panel.querySelector<HTMLButtonElement>(
       '[data-autosub-role="download-pack-btn"]'
     )!;
@@ -468,6 +485,9 @@ describe('SubtitleUIAdapter', () => {
     const statusBadge = panel.querySelector<HTMLElement>(
       '[data-autosub-role="status-badge"]'
     )!;
+    const statusMeta = panel.querySelector<HTMLElement>(
+      '[data-autosub-role="status-meta"]'
+    )!;
 
     // Auto target option + all SUPPORTED_LANGUAGES
     expect(targetSelect.options[0].value).toBe('auto');
@@ -475,8 +495,14 @@ describe('SubtitleUIAdapter', () => {
     expect(targetSelect.options.length).toBe(1 + SUPPORTED_LANGUAGES.length);
     expect(targetSelect.disabled).toBe(false);
 
-    // Model select contains full catalog
+    // Model, precision, backend, translation engine selects contain full option catalogs
     expect(modelSelect.options.length).toBe(ASR_MODEL_CATALOG.length);
+    expect(precisionSelect.options.length).toBe(ASR_PRECISION_OPTIONS.length);
+    expect(backendSelect.options.length).toBe(ASR_BACKEND_OPTIONS.length);
+    expect(translationEngineSelect.options.length).toBe(
+      TRANSLATION_ENGINE_OPTIONS.length
+    );
+    expect(translationEngineSelect.disabled).toBe(false);
 
     // Toggle AutoSub enabled
     toggleEnabled.checked = true;
@@ -501,6 +527,7 @@ describe('SubtitleUIAdapter', () => {
     );
 
     expect(targetSelect.disabled).toBe(true);
+    expect(translationEngineSelect.disabled).toBe(true);
     expect(targetSelect.value).toBe('ja');
     expect(targetSelect.options[0].textContent).toBe('跟随浏览器 (英语)');
     expect(actionBtn.classList.contains('bili-autosub-btn-active')).toBe(true);
@@ -530,6 +557,19 @@ describe('SubtitleUIAdapter', () => {
       'onnx-community/whisper-small'
     );
 
+    precisionSelect.value = 'fp16-q4';
+    precisionSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(callbacks.onSelectPrecision).toHaveBeenCalledWith('fp16-q4');
+
+    backendSelect.value = 'webgpu';
+    backendSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(callbacks.onSelectBackend).toHaveBeenCalledWith('webgpu');
+
+    translationEngineSelect.disabled = false;
+    translationEngineSelect.value = 'local-nllb';
+    translationEngineSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(callbacks.onSelectTranslationEngine).toHaveBeenCalledWith('local-nllb');
+
     exportBtn.click();
     expect(callbacks.onExportSrt).toHaveBeenCalledTimes(1);
 
@@ -542,13 +582,18 @@ describe('SubtitleUIAdapter', () => {
       mergeSettings({ ...baseSettings, enabled: true, translationEnabled: true }),
       {
         phase: 'running',
+        backend: 'webgpu',
+        asrDtypeLabel: 'FP16+Q4',
         detectedLanguage: 'ja',
         effectiveTargetLanguage: 'zh-Hans',
+        bufferedUntilSec: 90,
         translationDownloadNeeded: { sourceLang: 'ja', targetLang: 'zh-Hans' },
       },
       'zh-CN'
     );
     expect(statusBadge.textContent).toBe('日语 -> 简体中文');
+    expect(statusMeta.textContent).toContain('WebGPU FP16+Q4');
+    expect(statusMeta.hidden).toBe(false);
     expect(downloadBtn.parentElement?.hidden).toBe(false);
     downloadBtn.click();
     expect(callbacks.onRequestTranslationPackDownload).toHaveBeenCalledWith(

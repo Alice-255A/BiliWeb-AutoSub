@@ -10,6 +10,7 @@ import {
   type WhisperTokenizer,
 } from '@huggingface/transformers';
 import { cleanRecognizedText, isLikelyHallucination } from '@/audio/resampler-vad';
+import { resolveAsrDtypePlan } from '@/shared/asr-precision';
 import {
   normalizeLanguageCode,
   stabilizeDetectedLanguage,
@@ -77,6 +78,7 @@ export type AsrWorkerResponse =
       requestId: string;
       ok: true;
       backend?: 'webgpu' | 'wasm';
+      dtypeLabel?: string;
       modelId?: AsrModelId;
       cues?: AsrRecognizedCue[];
       detectedLanguage?: string;
@@ -152,6 +154,7 @@ const TIMED_FETCH = createHeaderTimeoutFetch();
 let savedOrtBaseUrl = '';
 let loadedModelId: AsrModelId | null = null;
 let loadedBackend: 'webgpu' | 'wasm' | null = null;
+let loadedDtypeLabel: string | null = null;
 let loadedHostMode: string | null = null;
 let loadedProcessor: Awaited<ReturnType<typeof AutoProcessor.from_pretrained>> | null = null;
 let loadedModel: WhisperForConditionalGeneration | null = null;
@@ -321,16 +324,36 @@ function applyModelHostEnv(
   }
 }
 
-async function isWebGpuAdapterAvailable(): Promise<boolean> {
+interface WebGpuCapabilities {
+  available: boolean;
+  hasF16: boolean;
+  maxBufferSize: number;
+}
+
+async function probeWebGpuCapabilities(): Promise<WebGpuCapabilities> {
   try {
     const nav = navigator as unknown as {
-      gpu?: { requestAdapter(): Promise<unknown> };
+      gpu?: {
+        requestAdapter(): Promise<{
+          features?: { has(name: string): boolean };
+          limits?: { maxBufferSize?: number };
+        } | null>;
+      };
     };
-    if (!nav?.gpu?.requestAdapter) return false;
+    if (!nav?.gpu?.requestAdapter) {
+      return { available: false, hasF16: false, maxBufferSize: 0 };
+    }
     const adapter = await nav.gpu.requestAdapter();
-    return Boolean(adapter);
+    if (!adapter) {
+      return { available: false, hasF16: false, maxBufferSize: 0 };
+    }
+    return {
+      available: true,
+      hasF16: Boolean(adapter.features?.has?.('shader-f16')),
+      maxBufferSize: Number(adapter.limits?.maxBufferSize ?? 0),
+    };
   } catch {
-    return false;
+    return { available: false, hasF16: false, maxBufferSize: 0 };
   }
 }
 
@@ -420,7 +443,7 @@ function createProgressEmitter(requestId: string | undefined, modelId: string) {
 }
 
 function hostSignature(settings: ExtensionSettings): string {
-  return `${settings.modelHost}|${settings.customModelHostUrl}|${settings.asrBackend}`;
+  return `${settings.modelHost}|${settings.customModelHostUrl}|${settings.asrBackend}|${settings.asrPrecision}`;
 }
 
 async function disposeLoadedModel(): Promise<void> {
@@ -429,6 +452,7 @@ async function disposeLoadedModel(): Promise<void> {
   loadedProcessor = null;
   loadedModelId = null;
   loadedBackend = null;
+  loadedDtypeLabel = null;
   loadedHostMode = null;
 
   if (prevModel && typeof prevModel.dispose === 'function') {
@@ -514,44 +538,56 @@ async function loadWhisperModel(
       ...hostCandidates.filter((h) => h !== workingHost),
     ];
 
-    // Step 2: Hardware backend selection (WebGPU with automatic fallback to WASM).
+    // Step 2: Hardware backend & precision selection (WebGPU with automatic fallback to WASM).
+    const gpuCaps =
+      settings.asrBackend === 'wasm'
+        ? { available: false, hasF16: false, maxBufferSize: 0 }
+        : await probeWebGpuCapabilities();
+
     const devicesToTry: Array<'webgpu' | 'wasm'> = [];
     if (settings.asrBackend === 'wasm') {
       devicesToTry.push('wasm');
     } else if (settings.asrBackend === 'webgpu') {
       devicesToTry.push('webgpu', 'wasm');
+    } else if (gpuCaps.available) {
+      devicesToTry.push('webgpu', 'wasm');
     } else {
-      const hasWebGpu = await isWebGpuAdapterAvailable();
-      if (hasWebGpu) {
-        devicesToTry.push('webgpu', 'wasm');
-      } else {
-        devicesToTry.push('wasm');
-      }
+      devicesToTry.push('wasm');
     }
 
     let model: WhisperForConditionalGeneration | null = null;
     let chosenBackend: 'webgpu' | 'wasm' = 'wasm';
+    let chosenDtypeLabel = 'Q8';
     let lastModelErr: unknown = null;
 
     for (const device of devicesToTry) {
-      const dtype: PretrainedModelOptions['dtype'] =
-        device === 'webgpu'
-          ? { encoder_model: 'fp32', decoder_model_merged: 'q4' }
-          : 'q8';
+      const dtypeCandidates = resolveAsrDtypePlan({
+        modelId,
+        device,
+        precision: settings.asrPrecision ?? 'auto',
+        hasF16: gpuCaps.hasF16,
+        maxBufferSize: gpuCaps.maxBufferSize,
+        includeOpfsFallback: isOpfs,
+      });
 
-      for (const host of orderedHosts) {
-        try {
-          applyModelHostEnv(settings, modelId, isOpfs ? undefined : host);
-          model = (await WhisperForConditionalGeneration.from_pretrained(modelId, {
-            device,
-            dtype,
-            progress_callback: progressCallback,
-          })) as WhisperForConditionalGeneration;
-          chosenBackend = device;
-          break;
-        } catch (err) {
-          lastModelErr = err;
+      for (const candidate of dtypeCandidates) {
+        for (const host of orderedHosts) {
+          try {
+            applyModelHostEnv(settings, modelId, isOpfs ? undefined : host);
+            model = (await WhisperForConditionalGeneration.from_pretrained(modelId, {
+              device,
+              dtype: candidate.dtype as PretrainedModelOptions['dtype'],
+              progress_callback: progressCallback,
+            })) as WhisperForConditionalGeneration;
+            chosenBackend = device;
+            chosenDtypeLabel = candidate.label;
+            break;
+          } catch (err) {
+            lastModelErr = err;
+          }
         }
+
+        if (model) break;
       }
 
       if (model) break;
@@ -566,6 +602,7 @@ async function loadWhisperModel(
     loadedModel = model;
     loadedModelId = modelId;
     loadedBackend = chosenBackend;
+    loadedDtypeLabel = chosenDtypeLabel;
     loadedHostMode = sig;
 
     progressCallback({ status: 'ready', task: 'automatic-speech-recognition', model: modelId });
@@ -955,6 +992,7 @@ async function handleTranscribe(
     requestId: req.requestId,
     ok: true,
     backend: loadedBackend ?? 'wasm',
+    dtypeLabel: loadedDtypeLabel ?? undefined,
     modelId: loadedModelId ?? req.settings.asrModelId,
     cues: allCues,
     detectedLanguage: lastDetectedLang,
@@ -987,6 +1025,7 @@ self.addEventListener('message', (event: MessageEvent<AsrWorkerRequest>) => {
           requestId: msg.requestId,
           ok: true,
           backend: loadedBackend ?? 'wasm',
+          dtypeLabel: loadedDtypeLabel ?? undefined,
           modelId: loadedModelId ?? msg.modelId,
         } satisfies AsrWorkerResponse);
         break;

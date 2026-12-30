@@ -121,6 +121,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .field label {
@@ -130,6 +131,9 @@ body {
 
 select,
 input[type="url"] {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   background: var(--bg);
   color: var(--text);
   border: 1px solid var(--border);

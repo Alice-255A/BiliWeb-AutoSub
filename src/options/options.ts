@@ -1,3 +1,4 @@
+import { ASR_PRECISION_OPTIONS } from '@/shared/asr-precision';
 import {
   SUPPORTED_LANGUAGES,
   getLanguageLabel,
@@ -11,6 +12,7 @@ import {
   NLLB_TRANSLATION_MODEL_ID,
   type AsrBackendPref,
   type AsrModelId,
+  type AsrPrecisionPref,
   type AudioCaptureMode,
   type ExtensionSettings,
   type ModelCacheEntry,
@@ -37,6 +39,7 @@ const elEnvChromeTranslator = document.getElementById('envChromeTranslator') as 
 const elEnvBrowserLang = document.getElementById('envBrowserLang') as HTMLSpanElement;
 
 const elOptAsrBackend = document.getElementById('optAsrBackend') as HTMLSelectElement;
+const elOptAsrPrecision = document.getElementById('optAsrPrecision') as HTMLSelectElement;
 const elOptSourceLang = document.getElementById('optSourceLang') as HTMLSelectElement;
 const elOptModelHost = document.getElementById('optModelHost') as HTMLSelectElement;
 const elOptCustomHostUrl = document.getElementById('optCustomHostUrl') as HTMLInputElement;
@@ -96,12 +99,31 @@ async function detectEnvironment(): Promise<void> {
   elEnvBrowserLang.textContent = `浏览器默认：${getLanguageLabel(browserLanguage)} (${rawLocale})`;
   elEnvBrowserLang.classList.add('ok');
 
-  const navGpu = (navigator as unknown as { gpu?: { requestAdapter(): Promise<unknown> } }).gpu;
+  const navGpu = (
+    navigator as unknown as {
+      gpu?: {
+        requestAdapter(): Promise<{
+          features?: { has(name: string): boolean };
+          limits?: { maxBufferSize?: number };
+        } | null>;
+      };
+    }
+  ).gpu;
   if (navGpu) {
     try {
       const adapter = await navGpu.requestAdapter();
       if (adapter) {
-        elEnvWebGpu.textContent = 'WebGPU：可用 (显卡加速)';
+        const hasF16 = Boolean(adapter.features?.has?.('shader-f16'));
+        const maxBufMb = adapter.limits?.maxBufferSize
+          ? Math.round(adapter.limits.maxBufferSize / (1024 * 1024))
+          : 0;
+        const details = [
+          hasF16 ? 'FP16' : '无 FP16',
+          maxBufMb > 0 ? `${maxBufMb}MB 缓冲` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        elEnvWebGpu.textContent = `WebGPU：可用 (${details})`;
         elEnvWebGpu.classList.add('ok');
       } else {
         elEnvWebGpu.textContent = 'WebGPU：无适配器 (将使用 WASM)';
@@ -126,6 +148,14 @@ async function detectEnvironment(): Promise<void> {
 }
 
 function populateLanguageSelects(): void {
+  elOptAsrPrecision.innerHTML = '';
+  for (const item of ASR_PRECISION_OPTIONS) {
+    const opt = document.createElement('option');
+    opt.value = item.value;
+    opt.textContent = item.label;
+    elOptAsrPrecision.appendChild(opt);
+  }
+
   elOptSourceLang.innerHTML = '<option value="auto">自动检测视频语言 (推荐)</option>';
   elOptTargetLang.innerHTML = `<option value="auto">跟随浏览器默认 (${getLanguageLabel(browserLanguage)})</option>`;
   elPackSourceLang.innerHTML = '';
@@ -290,10 +320,21 @@ async function preloadAsrModel(modelId: AsrModelId): Promise<void> {
       target: 'offscreen',
       modelId,
       settings: currentSettings,
-    } satisfies RuntimeMessage)) as { ok: boolean; error?: string; backend?: string };
+    } satisfies RuntimeMessage)) as {
+      ok: boolean;
+      error?: string;
+      backend?: string;
+      dtypeLabel?: string;
+    };
 
     if (res?.ok) {
-      elDownloadFile.textContent = `模型已就绪 (${modelId} · ${res.backend?.toUpperCase() ?? 'LOCAL'})`;
+      const suffix = [
+        res.backend?.toUpperCase() ?? 'LOCAL',
+        res.dtypeLabel ?? '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      elDownloadFile.textContent = `模型已就绪 (${modelId} · ${suffix})`;
       elDownloadPct.textContent = '100%';
       elDownloadBar.style.width = '100%';
       await refreshCacheStatus();
@@ -307,6 +348,7 @@ async function preloadAsrModel(modelId: AsrModelId): Promise<void> {
 
 function renderSettingsForm(s: ExtensionSettings): void {
   elOptAsrBackend.value = s.asrBackend;
+  elOptAsrPrecision.value = s.asrPrecision;
   elOptSourceLang.value = s.sourceLanguage;
   elOptModelHost.value = s.modelHost;
   elOptCustomHostUrl.value = s.customModelHostUrl;
@@ -339,14 +381,24 @@ function renderSettingsForm(s: ExtensionSettings): void {
   renderModelCatalog();
 }
 
-async function patchSettings(patch: Partial<ExtensionSettings>): Promise<void> {
-  currentSettings = await saveSettings(patch);
-  renderSettingsForm(currentSettings);
+let patchChain: Promise<void> = Promise.resolve();
+
+function patchSettings(patch: Partial<ExtensionSettings>): Promise<void> {
+  const run = async (): Promise<void> => {
+    currentSettings = await saveSettings(patch);
+    renderSettingsForm(currentSettings);
+  };
+  const next = patchChain.then(run, run);
+  patchChain = next;
+  return next;
 }
 
 function bindEvents(): void {
   elOptAsrBackend.addEventListener('change', () => {
     void patchSettings({ asrBackend: elOptAsrBackend.value as AsrBackendPref });
+  });
+  elOptAsrPrecision.addEventListener('change', () => {
+    void patchSettings({ asrPrecision: elOptAsrPrecision.value as AsrPrecisionPref });
   });
   elOptSourceLang.addEventListener('change', () => {
     void patchSettings({ sourceLanguage: elOptSourceLang.value });

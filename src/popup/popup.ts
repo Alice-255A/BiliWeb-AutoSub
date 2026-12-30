@@ -1,4 +1,9 @@
 import {
+  ASR_BACKEND_OPTIONS,
+  ASR_PRECISION_OPTIONS,
+  TRANSLATION_ENGINE_OPTIONS,
+} from '@/shared/asr-precision';
+import {
   SUPPORTED_LANGUAGES,
   getLanguageLabel,
   resolveTargetLanguage,
@@ -7,11 +12,14 @@ import { onSettingsChanged } from '@/shared/settings';
 import {
   ASR_MODEL_CATALOG,
   type ActiveTabState,
+  type AsrBackendPref,
   type AsrModelId,
+  type AsrPrecisionPref,
   type EngineStatus,
   type ExtensionSettings,
   type RuntimeMessage,
   type SubtitleDisplayMode,
+  type TranslationEnginePref,
 } from '@/shared/types';
 
 const elBackendBadge = document.getElementById('backendBadge') as HTMLSpanElement;
@@ -27,6 +35,11 @@ const elToggleTranslation = document.getElementById('toggleTranslation') as HTML
 const elSelectTargetLang = document.getElementById('selectTargetLang') as HTMLSelectElement;
 const elDisplayModeGroup = document.getElementById('displayModeGroup') as HTMLDivElement;
 const elSelectModel = document.getElementById('selectModel') as HTMLSelectElement;
+const elSelectPrecision = document.getElementById('selectPrecision') as HTMLSelectElement;
+const elSelectBackend = document.getElementById('selectBackend') as HTMLSelectElement;
+const elSelectTranslationEngine = document.getElementById(
+  'selectTranslationEngine'
+) as HTMLSelectElement;
 const elBtnExportSrt = document.getElementById('btnExportSrt') as HTMLButtonElement;
 const elBtnOpenOptions = document.getElementById('btnOpenOptions') as HTMLButtonElement;
 
@@ -57,9 +70,35 @@ function populateSelects(browserLanguage: string): void {
   for (const model of ASR_MODEL_CATALOG) {
     const opt = document.createElement('option');
     opt.value = model.id;
-    const shortName = model.label.replace(/\s*\([^)]*\)/, '');
+    const shortName = model.label
+      .replace(/\s*\([^)]*\)/, '')
+      .replace(/^Whisper\s+/i, '');
     opt.textContent = `${shortName} (~${model.approxSizeMb}MB)`;
     elSelectModel.appendChild(opt);
+  }
+
+  elSelectPrecision.innerHTML = '';
+  for (const item of ASR_PRECISION_OPTIONS) {
+    const opt = document.createElement('option');
+    opt.value = item.value;
+    opt.textContent = item.shortLabel;
+    elSelectPrecision.appendChild(opt);
+  }
+
+  elSelectBackend.innerHTML = '';
+  for (const item of ASR_BACKEND_OPTIONS) {
+    const opt = document.createElement('option');
+    opt.value = item.value;
+    opt.textContent = item.shortLabel;
+    elSelectBackend.appendChild(opt);
+  }
+
+  elSelectTranslationEngine.innerHTML = '';
+  for (const item of TRANSLATION_ENGINE_OPTIONS) {
+    const opt = document.createElement('option');
+    opt.value = item.value;
+    opt.textContent = item.shortLabel;
+    elSelectTranslationEngine.appendChild(opt);
   }
 }
 
@@ -77,7 +116,10 @@ function renderStatus(status: EngineStatus, state: ActiveTabState): void {
   elPhaseBadge.className = `pill ${badge.cls}`;
 
   if (status.backend) {
-    elBackendBadge.textContent = status.backend === 'webgpu' ? 'WebGPU 本地' : 'WASM 本地';
+    const hw = status.backend === 'webgpu' ? 'WebGPU' : 'WASM';
+    elBackendBadge.textContent = status.asrDtypeLabel
+      ? `${hw} · ${status.asrDtypeLabel}`
+      : `${hw} 本地`;
     elBackendBadge.className = 'pill pill-running';
   } else {
     elBackendBadge.textContent = '纯本地引擎';
@@ -138,6 +180,10 @@ function renderSettings(settings: ExtensionSettings): void {
   elSelectTargetLang.value = settings.targetLanguage;
   elSelectTargetLang.disabled = !settings.translationEnabled;
   elSelectModel.value = settings.asrModelId;
+  elSelectPrecision.value = settings.asrPrecision;
+  elSelectBackend.value = settings.asrBackend;
+  elSelectTranslationEngine.value = settings.translationEngine;
+  elSelectTranslationEngine.disabled = !settings.translationEnabled;
 
   const buttons = elDisplayModeGroup.querySelectorAll<HTMLButtonElement>('button[data-mode]');
   for (const btn of buttons) {
@@ -145,16 +191,23 @@ function renderSettings(settings: ExtensionSettings): void {
   }
 }
 
-async function updateSettings(patch: Partial<ExtensionSettings>): Promise<void> {
-  const res = (await chrome.runtime.sendMessage({
-    type: 'POPUP_UPDATE_SETTINGS',
-    patch,
-  } satisfies RuntimeMessage)) as { ok: boolean; settings?: ExtensionSettings };
-  if (res?.settings && currentState) {
-    currentState.settings = res.settings;
-    renderSettings(res.settings);
-    renderStatus(currentState.status, currentState);
-  }
+let updateChain: Promise<void> = Promise.resolve();
+
+function updateSettings(patch: Partial<ExtensionSettings>): Promise<void> {
+  const run = async (): Promise<void> => {
+    const res = (await chrome.runtime.sendMessage({
+      type: 'POPUP_UPDATE_SETTINGS',
+      patch,
+    } satisfies RuntimeMessage)) as { ok: boolean; settings?: ExtensionSettings };
+    if (res?.settings && currentState) {
+      currentState.settings = res.settings;
+      renderSettings(res.settings);
+      renderStatus(currentState.status, currentState);
+    }
+  };
+  const next = updateChain.then(run, run);
+  updateChain = next;
+  return next;
 }
 
 async function init(): Promise<void> {
@@ -181,6 +234,20 @@ async function init(): Promise<void> {
 
   elSelectModel.addEventListener('change', () => {
     void updateSettings({ asrModelId: elSelectModel.value as AsrModelId });
+  });
+
+  elSelectPrecision.addEventListener('change', () => {
+    void updateSettings({ asrPrecision: elSelectPrecision.value as AsrPrecisionPref });
+  });
+
+  elSelectBackend.addEventListener('change', () => {
+    void updateSettings({ asrBackend: elSelectBackend.value as AsrBackendPref });
+  });
+
+  elSelectTranslationEngine.addEventListener('change', () => {
+    void updateSettings({
+      translationEngine: elSelectTranslationEngine.value as TranslationEnginePref,
+    });
   });
 
   elDisplayModeGroup.addEventListener('click', (event) => {

@@ -10,11 +10,14 @@ import {
   saveSettings,
 } from '@/shared/settings';
 import type {
+  AsrBackendPref,
   AsrModelId,
+  AsrPrecisionPref,
   EngineStatus,
   ExtensionSettings,
   RuntimeMessage,
   SubtitleDisplayMode,
+  TranslationEnginePref,
 } from '@/shared/types';
 import { AudioCoordinator } from './audio-coordinator';
 import {
@@ -76,6 +79,15 @@ class BiliAutoSubController {
       },
       onSelectModel: (asrModelId: AsrModelId) => {
         void this.patchSettings({ asrModelId });
+      },
+      onSelectPrecision: (asrPrecision: AsrPrecisionPref) => {
+        void this.patchSettings({ asrPrecision });
+      },
+      onSelectBackend: (asrBackend: AsrBackendPref) => {
+        void this.patchSettings({ asrBackend });
+      },
+      onSelectTranslationEngine: (translationEngine: TranslationEnginePref) => {
+        void this.patchSettings({ translationEngine });
       },
       onRequestTranslationPackDownload: (sourceLang, targetLang) => {
         void this.handleDownloadChromeTranslationPack(sourceLang, targetLang);
@@ -193,11 +205,12 @@ class BiliAutoSubController {
       await this.audioCoordinator.setActive(true, next.audioCaptureMode);
     }
 
-    // If model or source language changed while running, cancel pending queue and replay buffered MSE audio
+    // If model, backend, precision, or source language changed while running, cancel pending queue and replay buffered MSE audio
     if (
       this.sessionActive &&
       (prev.asrModelId !== next.asrModelId ||
         prev.asrBackend !== next.asrBackend ||
+        prev.asrPrecision !== next.asrPrecision ||
         prev.sourceLanguage !== next.sourceLanguage)
     ) {
       this.cancelOffscreenJobs(this.videoKey);
@@ -206,6 +219,7 @@ class BiliAutoSubController {
       this.updateStatus({
         phase: 'loading',
         backend: undefined,
+        asrDtypeLabel: undefined,
         asrModelId: next.asrModelId,
         detectedLanguage: undefined,
         bufferedUntilSec: 0,

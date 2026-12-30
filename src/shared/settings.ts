@@ -7,6 +7,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   autoStartWhenNoNativeSubtitle: false,
   asrModelId: 'onnx-community/whisper-base',
   asrBackend: 'auto',
+  asrPrecision: 'auto',
   sourceLanguage: 'auto',
   translationEnabled: true,
   targetLanguage: 'auto',
@@ -49,23 +50,31 @@ export async function loadSettings(): Promise<ExtensionSettings> {
   return mergeSettings(stored[SETTINGS_STORAGE_KEY] as Partial<ExtensionSettings> | undefined);
 }
 
-export async function saveSettings(
+let saveSettingsQueue: Promise<ExtensionSettings> = Promise.resolve(mergeSettings());
+
+export function saveSettings(
   patch: Partial<ExtensionSettings>
 ): Promise<ExtensionSettings> {
-  const current = await loadSettings();
-  const next = mergeSettings({
-    ...current,
-    ...patch,
-    subtitleStyle: {
-      ...current.subtitleStyle,
-      ...(patch.subtitleStyle ?? {}),
-    },
-  });
+  const run = async (): Promise<ExtensionSettings> => {
+    const current = await loadSettings();
+    const next = mergeSettings({
+      ...current,
+      ...patch,
+      subtitleStyle: {
+        ...current.subtitleStyle,
+        ...(patch.subtitleStyle ?? {}),
+      },
+    });
 
-  if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-    await chrome.storage.local.set({ [SETTINGS_STORAGE_KEY]: next });
-  }
-  return next;
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      await chrome.storage.local.set({ [SETTINGS_STORAGE_KEY]: next });
+    }
+    return next;
+  };
+
+  const nextPromise = saveSettingsQueue.then(run, run);
+  saveSettingsQueue = nextPromise;
+  return nextPromise;
 }
 
 export function onSettingsChanged(

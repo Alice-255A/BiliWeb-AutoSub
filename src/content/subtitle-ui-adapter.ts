@@ -1,4 +1,9 @@
 import {
+  ASR_BACKEND_OPTIONS,
+  ASR_PRECISION_OPTIONS,
+  TRANSLATION_ENGINE_OPTIONS,
+} from '../shared/asr-precision';
+import {
   SUPPORTED_LANGUAGES,
   getLanguageLabel,
   normalizeLanguageCode,
@@ -6,10 +11,13 @@ import {
 } from '../shared/languages';
 import {
   ASR_MODEL_CATALOG,
+  type AsrBackendPref,
   type AsrModelId,
+  type AsrPrecisionPref,
   type EngineStatus,
   type ExtensionSettings,
   type SubtitleDisplayMode,
+  type TranslationEnginePref,
 } from '../shared/types';
 import {
   isNativeSubtitleTrackItem,
@@ -23,6 +31,9 @@ export interface SubtitleUICallbacks {
   onSelectDisplayMode(displayMode: SubtitleDisplayMode): void;
   onSelectSourceLanguage(sourceLanguage: string): void;
   onSelectModel(modelId: AsrModelId): void;
+  onSelectPrecision(precision: AsrPrecisionPref): void;
+  onSelectBackend(backend: AsrBackendPref): void;
+  onSelectTranslationEngine(engine: TranslationEnginePref): void;
   onRequestTranslationPackDownload(sourceLang: string, targetLang: string): void;
   onExportSrt(): void;
   onOpenOptions(): void;
@@ -96,6 +107,9 @@ export class SubtitleUIAdapter {
   private downloadPackBtn: HTMLButtonElement | null = null;
   private sourceLangSelect: HTMLSelectElement | null = null;
   private modelSelect: HTMLSelectElement | null = null;
+  private precisionSelect: HTMLSelectElement | null = null;
+  private backendSelect: HTMLSelectElement | null = null;
+  private translationEngineSelect: HTMLSelectElement | null = null;
 
   private nativeMutationObserver: MutationObserver | null = null;
   private prevNativeActive = false;
@@ -201,6 +215,20 @@ export class SubtitleUIAdapter {
     }
     if (this.modelSelect) {
       this.modelSelect.value = settings.asrModelId;
+    }
+    if (this.precisionSelect) {
+      this.precisionSelect.value = settings.asrPrecision;
+    }
+    if (this.backendSelect) {
+      this.backendSelect.value = settings.asrBackend;
+    }
+    if (this.translationEngineSelect) {
+      this.translationEngineSelect.value = settings.translationEngine;
+      this.translationEngineSelect.disabled = !settings.translationEnabled;
+      this.translationEngineSelect.classList.toggle(
+        'is-disabled',
+        !settings.translationEnabled
+      );
     }
 
     // 7. Status badge & meta line
@@ -452,11 +480,22 @@ export class SubtitleUIAdapter {
     if (!this.actionBtn || !container) return;
 
     const menu = this.actionBtn.querySelector<HTMLElement>('.bili-autosub-menu');
+    const menuContent = this.actionBtn.querySelector<HTMLElement>(
+      '.bili-autosub-menu-content'
+    );
     if (!menu) return;
 
     menu.style.setProperty('--bili-autosub-menu-shift-x', '0px');
 
     const containerRect = container.getBoundingClientRect();
+    const btnRect = this.actionBtn.getBoundingClientRect();
+    if (menuContent && containerRect.height > 0 && btnRect.top > containerRect.top) {
+      const availableAbove = Math.floor(btnRect.top - containerRect.top - 22);
+      if (availableAbove >= 160) {
+        menuContent.style.maxHeight = `${Math.min(440, availableAbove)}px`;
+      }
+    }
+
     const menuRect = menu.getBoundingClientRect();
     if (containerRect.width <= 0 || menuRect.width <= 0) {
       if (allowDeferredRetry && typeof window !== 'undefined') {
@@ -569,7 +608,10 @@ export class SubtitleUIAdapter {
         badge.textContent = '加载中...';
         badge.classList.add('is-loading');
         if (status.backend) {
-          meta.textContent = `引擎: ${status.backend.toUpperCase()}`;
+          const hw = status.backend.toUpperCase();
+          meta.textContent = status.asrDtypeLabel
+            ? `引擎: ${hw} · ${status.asrDtypeLabel}`
+            : `引擎: ${hw}`;
           meta.hidden = false;
         }
         break;
@@ -598,6 +640,12 @@ export class SubtitleUIAdapter {
           ? normalizeLanguageCode(status.effectiveTargetLanguage)
           : resolveTargetLanguage(settings.targetLanguage, this.currentBrowserLang);
 
+        const hwMeta = status.backend
+          ? `${status.backend === 'webgpu' ? 'WebGPU' : 'WASM'}${
+              status.asrDtypeLabel ? ` ${status.asrDtypeLabel}` : ''
+            }`
+          : '';
+
         if (detected !== 'unknown' && detected !== 'auto') {
           if (settings.translationEnabled && detected !== effectiveTarget) {
             badge.textContent = `${getLanguageLabel(detected)} -> ${getLanguageLabel(
@@ -607,12 +655,19 @@ export class SubtitleUIAdapter {
             badge.textContent = getLanguageLabel(detected);
           }
 
+          const metaParts: string[] = [];
           if (
             typeof status.bufferedUntilSec === 'number' &&
             status.bufferedUntilSec > 0
           ) {
+            metaParts.push(`已缓冲 ${formatDurationMmSs(status.bufferedUntilSec)}`);
+          }
+          if (hwMeta) {
+            metaParts.push(hwMeta);
+          }
+          if (metaParts.length > 0) {
             meta.className = 'bili-autosub-status-meta';
-            meta.textContent = `已缓冲 ${formatDurationMmSs(status.bufferedUntilSec)}`;
+            meta.textContent = metaParts.join(' · ');
             meta.hidden = false;
           }
         } else if (
@@ -620,8 +675,18 @@ export class SubtitleUIAdapter {
           status.bufferedUntilSec > 0
         ) {
           badge.textContent = `已缓冲 ${formatDurationMmSs(status.bufferedUntilSec)}`;
+          if (hwMeta) {
+            meta.className = 'bili-autosub-status-meta';
+            meta.textContent = hwMeta;
+            meta.hidden = false;
+          }
         } else {
           badge.textContent = '识别中...';
+          if (hwMeta) {
+            meta.className = 'bili-autosub-status-meta';
+            meta.textContent = hwMeta;
+            meta.hidden = false;
+          }
         }
         break;
       }
@@ -794,6 +859,9 @@ export class SubtitleUIAdapter {
     // Row 6: Collapsible 高级与工具 <details>
     const details = document.createElement('details');
     details.className = 'bili-autosub-advanced';
+    details.addEventListener('toggle', () => {
+      this.clampMenuWithinPlayer();
+    });
 
     const summary = document.createElement('summary');
     summary.className = 'bili-autosub-advanced-summary';
@@ -853,7 +921,10 @@ export class SubtitleUIAdapter {
     for (const item of ASR_MODEL_CATALOG) {
       const opt = document.createElement('option');
       opt.value = item.id;
-      opt.textContent = `${item.label} (~${item.approxSizeMb}MB)`;
+      const shortName = item.label
+        .replace(/\s*\([^)]*\)/, '')
+        .replace(/^Whisper\s+/i, '');
+      opt.textContent = `${shortName} (~${item.approxSizeMb}MB)`;
       modelSelect.appendChild(opt);
     }
 
@@ -865,6 +936,95 @@ export class SubtitleUIAdapter {
     modelRow.appendChild(modelLabel);
     modelRow.appendChild(modelSelect);
     advBody.appendChild(modelRow);
+
+    // Precision select
+    const precisionRow = document.createElement('div');
+    precisionRow.className = 'bili-autosub-field-row';
+
+    const precisionLabel = document.createElement('label');
+    precisionLabel.className = 'bili-autosub-label';
+    precisionLabel.textContent = '模型精度';
+
+    const precisionSelect = document.createElement('select');
+    precisionSelect.className = 'bili-autosub-select';
+    precisionSelect.dataset.autosubRole = 'select-precision';
+    precisionSelect.setAttribute('aria-label', '模型精度与量化');
+
+    for (const item of ASR_PRECISION_OPTIONS) {
+      const opt = document.createElement('option');
+      opt.value = item.value;
+      opt.textContent = item.shortLabel;
+      precisionSelect.appendChild(opt);
+    }
+
+    precisionSelect.addEventListener('change', () => {
+      this.callbacks.onSelectPrecision(precisionSelect.value as AsrPrecisionPref);
+    });
+    this.precisionSelect = precisionSelect;
+
+    precisionRow.appendChild(precisionLabel);
+    precisionRow.appendChild(precisionSelect);
+    advBody.appendChild(precisionRow);
+
+    // Hardware backend select
+    const backendRow = document.createElement('div');
+    backendRow.className = 'bili-autosub-field-row';
+
+    const backendLabel = document.createElement('label');
+    backendLabel.className = 'bili-autosub-label';
+    backendLabel.textContent = '推理硬件';
+
+    const backendSelect = document.createElement('select');
+    backendSelect.className = 'bili-autosub-select';
+    backendSelect.dataset.autosubRole = 'select-backend';
+    backendSelect.setAttribute('aria-label', '推理硬件加速');
+
+    for (const item of ASR_BACKEND_OPTIONS) {
+      const opt = document.createElement('option');
+      opt.value = item.value;
+      opt.textContent = item.shortLabel;
+      backendSelect.appendChild(opt);
+    }
+
+    backendSelect.addEventListener('change', () => {
+      this.callbacks.onSelectBackend(backendSelect.value as AsrBackendPref);
+    });
+    this.backendSelect = backendSelect;
+
+    backendRow.appendChild(backendLabel);
+    backendRow.appendChild(backendSelect);
+    advBody.appendChild(backendRow);
+
+    // Translation engine select
+    const trEngineRow = document.createElement('div');
+    trEngineRow.className = 'bili-autosub-field-row';
+
+    const trEngineLabel = document.createElement('label');
+    trEngineLabel.className = 'bili-autosub-label';
+    trEngineLabel.textContent = '翻译引擎';
+
+    const trEngineSelect = document.createElement('select');
+    trEngineSelect.className = 'bili-autosub-select';
+    trEngineSelect.dataset.autosubRole = 'select-translation-engine';
+    trEngineSelect.setAttribute('aria-label', '本地翻译引擎');
+
+    for (const item of TRANSLATION_ENGINE_OPTIONS) {
+      const opt = document.createElement('option');
+      opt.value = item.value;
+      opt.textContent = item.shortLabel;
+      trEngineSelect.appendChild(opt);
+    }
+
+    trEngineSelect.addEventListener('change', () => {
+      this.callbacks.onSelectTranslationEngine(
+        trEngineSelect.value as TranslationEnginePref
+      );
+    });
+    this.translationEngineSelect = trEngineSelect;
+
+    trEngineRow.appendChild(trEngineLabel);
+    trEngineRow.appendChild(trEngineSelect);
+    advBody.appendChild(trEngineRow);
 
     // Action buttons: 导出 SRT & 模型与设置
     const actionsRow = document.createElement('div');

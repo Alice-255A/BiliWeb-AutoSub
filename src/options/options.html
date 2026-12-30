@@ -46,6 +46,14 @@
           </div>
         </div>
 
+        <div class="field">
+          <label for="optAsrPrecision">模型精度 / 量化</label>
+          <select id="optAsrPrecision"></select>
+          <p class="hint">
+            「自动推荐」在支持 FP16 的显卡上会自动为 Whisper Large V3 Turbo 选择 FP16+Q4（绕开 WebGPU 2GB 单缓冲区限制），其余模型使用 FP32+Q4；若希望更低显存占用或更快下载，可切换为「全 Q4 量化」。
+          </p>
+        </div>
+
         <div class="grid-2">
           <div class="field">
             <label for="optModelHost">模型下载镜像源</label>

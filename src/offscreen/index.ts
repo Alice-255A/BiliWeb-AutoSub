@@ -46,6 +46,7 @@ let asrWorkerInitialized = false;
 let asrSeq = 0;
 let bridgeSeq = 0;
 let currentBackend: 'webgpu' | 'wasm' | undefined;
+let currentDtypeLabel: string | undefined;
 let currentAsrModelId: AsrModelId | undefined;
 let activeStatusTabId: number | undefined;
 let activeTranslationTabId: number | undefined;
@@ -208,6 +209,7 @@ const translator = new LocalTranslationCoordinator({
           phase: ev.status === 'ready' ? 'running' : 'downloading',
           asrModelId: currentAsrModelId,
           backend: currentBackend,
+          asrDtypeLabel: currentDtypeLabel,
           downloadKind: 'translation',
           downloadProgress: ev.progress,
           downloadFile: ev.file ?? ev.modelId,
@@ -241,6 +243,7 @@ async function drainQueue(): Promise<void> {
             phase: 'error',
             asrModelId: currentAsrModelId,
             backend: currentBackend,
+            asrDtypeLabel: currentDtypeLabel,
             errorMessage: err instanceof Error ? err.message : String(err),
           });
         }
@@ -385,6 +388,7 @@ async function runCueTranslationBatch(params: {
           pushEngineStatus(tabId, {
             phase: 'running',
             backend: currentBackend,
+            asrDtypeLabel: currentDtypeLabel,
             asrModelId: currentAsrModelId,
             effectiveTargetLanguage: targetLang,
             translationDownloadNeeded: downloadNeeded,
@@ -431,6 +435,7 @@ async function runCueTranslationBatch(params: {
   pushEngineStatus(tabId, {
     phase: 'running',
     backend: currentBackend,
+    asrDtypeLabel: currentDtypeLabel,
     asrModelId: currentAsrModelId,
     effectiveTargetLanguage: targetLang,
     translationEngine: lastEngine,
@@ -480,6 +485,7 @@ async function runTranscriptionPipeline(params: {
     pushEngineStatus(tabId, {
       phase: 'running',
       backend: currentBackend,
+      asrDtypeLabel: currentDtypeLabel,
       asrModelId: settings.asrModelId,
       effectiveTargetLanguage: effectiveTarget,
       audioMode,
@@ -513,6 +519,7 @@ async function runTranscriptionPipeline(params: {
   }
 
   currentBackend = asrRes.backend ?? currentBackend;
+  currentDtypeLabel = asrRes.dtypeLabel ?? currentDtypeLabel;
   currentAsrModelId = asrRes.modelId ?? settings.asrModelId;
 
   const rawCues = asrRes.cues ?? [];
@@ -590,6 +597,7 @@ async function runTranscriptionPipeline(params: {
   pushEngineStatus(tabId, {
     phase: 'running',
     backend: currentBackend,
+    asrDtypeLabel: currentDtypeLabel,
     asrModelId: currentAsrModelId,
     detectedLanguage,
     effectiveTargetLanguage: effectiveTarget,
@@ -742,6 +750,7 @@ async function clearModelCache(modelId?: string): Promise<void> {
       asrWorker.postMessage({ type: 'UNLOAD' } satisfies AsrWorkerRequest);
     }
     currentAsrModelId = undefined;
+    currentDtypeLabel = undefined;
   }
 
   if (!modelId || modelId === NLLB_TRANSLATION_MODEL_ID) {
@@ -874,8 +883,13 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
         .then((res) => {
           if (res.ok) {
             currentBackend = res.backend ?? currentBackend;
+            currentDtypeLabel = res.dtypeLabel ?? currentDtypeLabel;
             currentAsrModelId = res.modelId ?? message.modelId;
-            sendResponse({ ok: true, backend: currentBackend });
+            sendResponse({
+              ok: true,
+              backend: currentBackend,
+              dtypeLabel: currentDtypeLabel,
+            });
           } else {
             sendResponse({ ok: false, error: res.error });
           }
