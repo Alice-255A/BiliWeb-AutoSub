@@ -256,7 +256,7 @@ describe('SubtitleUIAdapter', () => {
     document.body.innerHTML = '';
   });
 
-  it('Scenario A: mounts inside visible native subtitle menu without breaking native items or listeners', () => {
+  it('always mounts a standalone AI subtitle button without modifying visible native subtitle menu or listeners', () => {
     const dom = buildMockBilibiliPlayer({
       nativeMode: 'visible',
       withNativeTracks: true,
@@ -270,25 +270,29 @@ describe('SubtitleUIAdapter', () => {
 
     adapter.mount(dom.refs, baseSettings, idleStatus, 'zh-CN');
 
-    // Should NOT create a synthetic button
-    expect(document.querySelector('.bili-autosub-synthetic')).toBeNull();
+    // Dedicated standalone button mounted inside controlBarRight right before native subtitle button
+    const actionBtn = dom.controlBarRight.querySelector<HTMLElement>('.bili-autosub-btn');
+    expect(actionBtn).not.toBeNull();
+    expect(actionBtn?.classList.contains('bpx-player-ctrl-subtitle')).toBe(false);
+    expect(actionBtn?.nextElementSibling).toBe(dom.nativeSubtitleBtn);
+    expect(actionBtn?.querySelector('.bili-autosub-panel')).not.toBeNull();
 
-    // Panel appended inside native menu content alongside preserved native items
+    // Native subtitle button DOM & menu remain 100% untouched (zero injected panel/classes)
+    expect(dom.nativeSubtitleBtn!.querySelector('.bili-autosub-panel')).toBeNull();
+    expect(dom.nativeSubtitleBtn!.classList.contains('bili-autosub-btn-active')).toBe(false);
+    expect(dom.nativeSubtitleBtn!.classList.contains('bili-autosub-force-visible')).toBe(false);
     const menuContent = dom.nativeSubtitleBtn!.querySelector(
       '.bpx-player-ctrl-subtitle-menu-content'
     )!;
     expect(menuContent.querySelectorAll('.bpx-player-ctrl-subtitle-language-item')).toHaveLength(3);
-    const panel = menuContent.querySelector('.bili-autosub-panel');
-    expect(panel).not.toBeNull();
-    expect(panel?.classList.contains('bili-autosub-has-divider')).toBe(true);
 
-    // Clicking native track still fires Bilibili's listener intact
+    // Clicking native track still fires Bilibili's listener intact AND notifies mutual exclusion
     zhTrack.click();
     expect(nativeTrackClickSpy).toHaveBeenCalledTimes(1);
     expect(callbacks.onNativeSubtitleActivated).toHaveBeenCalledTimes(1);
   });
 
-  it('Scenario B: forces hidden native button visible (.bili-autosub-force-visible) for hidden attr, class, and display:none', () => {
+  it('never forces hidden native subtitle buttons visible and always displays the standalone AI button instead', () => {
     for (const mode of ['hidden-attr', 'hidden-class', 'hidden-style'] as const) {
       const localAdapter = new SubtitleUIAdapter(createCallbacks());
       const dom = buildMockBilibiliPlayer({
@@ -299,19 +303,20 @@ describe('SubtitleUIAdapter', () => {
       localAdapter.mount(dom.refs, baseSettings, idleStatus, 'zh-CN');
 
       expect(dom.nativeSubtitleBtn!.classList.contains('bili-autosub-force-visible')).toBe(
-        true
-      );
-      expect(dom.nativeSubtitleBtn!.querySelector('.bili-autosub-panel')).not.toBeNull();
-      expect(document.querySelector('.bili-autosub-synthetic')).toBeNull();
-
-      localAdapter.destroy();
-      expect(dom.nativeSubtitleBtn!.classList.contains('bili-autosub-force-visible')).toBe(
         false
       );
+      expect(dom.nativeSubtitleBtn!.querySelector('.bili-autosub-panel')).toBeNull();
+
+      const actionBtn = dom.controlBarRight.querySelector<HTMLElement>('.bili-autosub-btn');
+      expect(actionBtn).not.toBeNull();
+      expect(actionBtn?.querySelector('.bili-autosub-panel')).not.toBeNull();
+
+      localAdapter.destroy();
+      expect(dom.controlBarRight.querySelector('.bili-autosub-btn')).toBeNull();
     }
   });
 
-  it('Scenario C: creates synthetic button when native absent, then seamlessly migrates to real native button', () => {
+  it('keeps standalone AI button mounted cleanly across SPA transitions between absent and present native subtitle buttons', () => {
     const domNoNative = buildMockBilibiliPlayer({
       nativeMode: 'absent',
       withNativeTracks: false,
@@ -319,18 +324,17 @@ describe('SubtitleUIAdapter', () => {
 
     adapter.mount(domNoNative.refs, baseSettings, idleStatus, 'zh-CN');
 
-    const syntheticBtn = domNoNative.controlBarRight.querySelector<HTMLElement>(
-      '.bili-autosub-synthetic'
+    const actionBtn = domNoNative.controlBarRight.querySelector<HTMLElement>(
+      '.bili-autosub-btn'
     );
-    expect(syntheticBtn).not.toBeNull();
-    expect(syntheticBtn?.classList.contains('bpx-player-ctrl-subtitle')).toBe(true);
-    expect(syntheticBtn?.querySelector('.bili-autosub-panel')).not.toBeNull();
+    expect(actionBtn).not.toBeNull();
+    expect(actionBtn?.querySelector('.bili-autosub-panel')).not.toBeNull();
 
-    // Inserted before volume button (standard subtitle slot)
+    // Inserted before volume button when native subtitle button is absent
     const volumeBtn = domNoNative.controlBarRight.querySelector(
       '.bpx-player-ctrl-volume'
     );
-    expect(syntheticBtn?.nextElementSibling).toBe(volumeBtn);
+    expect(actionBtn?.nextElementSibling).toBe(volumeBtn);
 
     // Now simulate SPA navigation to a video that has a real native subtitle button
     const realNativeBtn = document.createElement('div');
@@ -354,12 +358,11 @@ describe('SubtitleUIAdapter', () => {
 
     adapter.mount(migratedRefs, baseSettings, idleStatus, 'zh-CN');
 
-    // Synthetic button is gone and panel migrated into the real native menu
-    expect(document.querySelector('.bili-autosub-synthetic')).toBeNull();
-    expect(realNativeBtn.querySelector('.bili-autosub-panel')).not.toBeNull();
-    expect(
-      realNativeBtn.querySelectorAll('.bpx-player-ctrl-subtitle-language-item')
-    ).toHaveLength(2);
+    // Standalone button stays intact right before native subtitle button; native menu stays untouched
+    expect(domNoNative.controlBarRight.querySelectorAll('.bili-autosub-btn')).toHaveLength(1);
+    expect(actionBtn?.nextElementSibling).toBe(realNativeBtn);
+    expect(realNativeBtn.querySelector('.bili-autosub-panel')).toBeNull();
+    expect(actionBtn?.querySelector('.bili-autosub-panel')).not.toBeNull();
   });
 
   it('enforces mutual exclusion on native track click, MutationObserver, and deactivateNativeSubtitleIfActive()', async () => {
@@ -436,7 +439,8 @@ describe('SubtitleUIAdapter', () => {
 
     adapter.mount(dom.refs, baseSettings, idleStatus, 'zh-CN');
 
-    const panel = dom.nativeSubtitleBtn!.querySelector('.bili-autosub-panel')!;
+    const actionBtn = dom.controlBarRight.querySelector<HTMLElement>('.bili-autosub-btn')!;
+    const panel = actionBtn.querySelector('.bili-autosub-panel')!;
     const toggleEnabled = panel.querySelector<HTMLInputElement>(
       '[data-autosub-role="toggle-enabled"]'
     )!;
@@ -499,9 +503,8 @@ describe('SubtitleUIAdapter', () => {
     expect(targetSelect.disabled).toBe(true);
     expect(targetSelect.value).toBe('ja');
     expect(targetSelect.options[0].textContent).toBe('跟随浏览器 (英语)');
-    expect(dom.nativeSubtitleBtn!.classList.contains('bili-autosub-btn-active')).toBe(
-      true
-    );
+    expect(actionBtn.classList.contains('bili-autosub-btn-active')).toBe(true);
+    expect(dom.nativeSubtitleBtn!.classList.contains('bili-autosub-btn-active')).toBe(false);
 
     // Manual target language override
     targetSelect.disabled = false;
@@ -587,12 +590,10 @@ describe('SubtitleUIAdapter', () => {
       'zh-CN'
     );
 
-    const syntheticBtn = dom.controlBarRight.querySelector<HTMLElement>(
-      '.bili-autosub-synthetic'
+    const actionBtn = dom.controlBarRight.querySelector<HTMLElement>(
+      '.bili-autosub-btn'
     )!;
-    const menu = syntheticBtn.querySelector<HTMLElement>(
-      '.bpx-player-ctrl-subtitle-menu'
-    )!;
+    const menu = actionBtn.querySelector<HTMLElement>('.bili-autosub-menu')!;
 
     // Simulate a narrow player where the centered 272px menu overflows the right edge by 42px
     vi.spyOn(dom.container, 'getBoundingClientRect').mockReturnValue({
@@ -618,31 +619,31 @@ describe('SubtitleUIAdapter', () => {
       toJSON: () => ({}),
     });
 
-    syntheticBtn.click();
+    actionBtn.click();
     // 400 - 8 (margin) - 442 = -50px shift left to keep menu completely inside player
     expect(menu.style.getPropertyValue('--bili-autosub-menu-shift-x')).toBe('-50px');
   });
 
-  it('repositions synthetic CC button before volume control when Bilibili appends volume after initial mount', () => {
+  it('repositions standalone AI button before volume control when Bilibili appends volume after initial mount', () => {
     const dom = buildMockBilibiliPlayer({
       nativeMode: 'absent',
       videoKey: 'video:BV1latevol:p1',
     });
-    // Remove volume & full initially so synthetic button prepends before quality
+    // Remove volume & full initially so standalone button prepends before quality
     const volumeBtn = dom.controlBarRight.querySelector('.bpx-player-ctrl-volume')!;
     const fullBtn = dom.controlBarRight.querySelector('.bpx-player-ctrl-full')!;
     volumeBtn.remove();
     fullBtn.remove();
 
     adapter.mount(dom.refs, baseSettings, idleStatus, 'zh-CN');
-    const syntheticBtn = dom.controlBarRight.querySelector('.bili-autosub-synthetic')!;
-    expect(dom.controlBarRight.firstElementChild).toBe(syntheticBtn);
+    const actionBtn = dom.controlBarRight.querySelector('.bili-autosub-btn')!;
+    expect(dom.controlBarRight.firstElementChild).toBe(actionBtn);
 
-    // Bilibili later inserts volume & full -> update() / mount() repositions syntheticBtn right before volume
+    // Bilibili later inserts volume & full -> mount() repositions actionBtn right before volume
     dom.controlBarRight.appendChild(volumeBtn);
     dom.controlBarRight.appendChild(fullBtn);
     adapter.mount(dom.refs, baseSettings, idleStatus, 'zh-CN');
-    expect(syntheticBtn.nextElementSibling).toBe(volumeBtn);
+    expect(actionBtn.nextElementSibling).toBe(volumeBtn);
   });
 });
 

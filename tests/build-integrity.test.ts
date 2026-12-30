@@ -62,12 +62,11 @@ describe('MV3 dist build integrity', () => {
     expect(files.some((f) => f.includes('asyncify'))).toBe(true);
   });
 
-  it('enforces explicit non-collapsing popup menu width and native bui-panel column stacking in dist/styles.css', () => {
+  it('enforces explicit non-collapsing standalone AI button and menu width in dist/styles.css', () => {
     const css = fs.readFileSync(path.join(distDir, 'styles.css'), 'utf8');
-    expect(css).toMatch(/\.bpx-player-ctrl-subtitle-menu[\s\S]*min-width:\s*272px\s*!important/);
-    expect(css).toMatch(/\.bpx-player-ctrl-subtitle-menu-content[\s\S]*min-width:\s*272px\s*!important/);
+    expect(css).toMatch(/\.bili-autosub-btn\s+\.bili-autosub-menu[\s\S]*min-width:\s*272px\s*!important/);
+    expect(css).toMatch(/\.bili-autosub-menu-content[\s\S]*min-width:\s*272px\s*!important/);
     expect(css).toContain('overflow-x: hidden !important');
-    expect(css).toMatch(/\.bpx-player-ctrl-subtitle-menu:has\(>\s*\.bili-autosub-panel\)[\s\S]*flex-direction:\s*column\s*!important/);
-    expect(css).toMatch(/\.bili-autosub-synthetic[\s\S]*width:\s*36px\s*!important/);
+    expect(css).not.toContain('.bili-autosub-force-visible');
   });
 });

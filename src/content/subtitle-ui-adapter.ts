@@ -32,7 +32,8 @@ export interface SubtitleUICallbacks {
 const NATIVE_CLOSE_SELECTOR =
   '.bpx-player-ctrl-subtitle-close-switch, [data-lan="off"], [data-lan="close"]';
 
-const SUBTITLE_SLOT_AFTER_SELECTORS = [
+const ACTION_BUTTON_AFTER_SELECTORS = [
+  '.bpx-player-ctrl-subtitle',
   '.bpx-player-ctrl-volume',
   '.bpx-player-ctrl-setting',
   '.bpx-player-ctrl-pip',
@@ -57,27 +58,14 @@ function formatDurationMmSs(seconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-function isElementHidden(el: HTMLElement): boolean {
-  if (el.hidden || el.hasAttribute('hidden')) return true;
-  if (el.classList.contains('bpx-state-hidden')) return true;
-  if (el.style.display === 'none' || el.style.visibility === 'hidden') return true;
-  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-    const computed = window.getComputedStyle(el);
-    if (computed.display === 'none' || computed.visibility === 'hidden') {
-      return true;
-    }
-  }
-  return false;
-}
-
-function createBilibiliSubtitleIconSvg(): SVGSVGElement {
+function createAutoSubIconSvg(): SVGSVGElement {
   const svgNS = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(svgNS, 'svg');
   svg.setAttribute('viewBox', '0 0 22 22');
-  svg.setAttribute('width', '22');
-  svg.setAttribute('height', '22');
+  svg.setAttribute('width', '16');
+  svg.setAttribute('height', '16');
   svg.setAttribute('aria-hidden', 'true');
-  svg.classList.add('bili-autosub-cc-svg');
+  svg.classList.add('bili-autosub-btn-svg');
 
   const path = document.createElementNS(svgNS, 'path');
   path.setAttribute(
@@ -94,9 +82,7 @@ export class SubtitleUIAdapter {
 
   private refs: BilibiliPlayerRefs | null = null;
   private nativeBtn: HTMLElement | null = null;
-  private syntheticBtn: HTMLElement | null = null;
-  private injectedMenu: HTMLElement | null = null;
-  private forcedVisibleNativeBtn: HTMLElement | null = null;
+  private actionBtn: HTMLElement | null = null;
 
   private panelEl: HTMLElement | null = null;
   private statusBadgeEl: HTMLElement | null = null;
@@ -139,11 +125,11 @@ export class SubtitleUIAdapter {
       this.panelEl = this.createPanelElement();
     }
 
-    if (refs.nativeSubtitleBtn) {
-      this.mountIntoNativeButton(refs.nativeSubtitleBtn);
-    } else {
-      this.mountWithSyntheticButton(refs.controlBarRight);
-    }
+    // Always mount our own dedicated control-bar button (never reuse or mutate Bilibili's native subtitle button)
+    this.mountDedicatedButton(refs.controlBarRight);
+
+    // Keep read-only observation on Bilibili's native subtitle button (if present) for mutual exclusion
+    this.syncNativeSubtitleObserver(refs.nativeSubtitleBtn);
 
     this.attachDocumentOutsideClickListener();
     this.update(settings, status, browserLanguage);
@@ -220,19 +206,15 @@ export class SubtitleUIAdapter {
     // 7. Status badge & meta line
     this.renderStatusBadge(settings, status);
 
-    // 8. Active icon indicator on the host subtitle button
-    const hostBtn = this.getHostButton();
-    if (hostBtn) {
+    // 8. Active indicator on our dedicated AutoSub button
+    if (this.actionBtn) {
       const isAutoSubActive = settings.enabled && status.phase !== 'paused';
-      hostBtn.classList.toggle('bili-autosub-btn-active', isAutoSubActive);
+      this.actionBtn.classList.toggle('bili-autosub-btn-active', isAutoSubActive);
     }
 
-    // 9. Keep divider state synced if native subtitle tracks exist above panel
-    this.syncPanelDivider();
-
-    // 10. Reposition synthetic button if Bilibili inserted volume/setting controls after initial mount
-    if (this.syntheticBtn && this.refs?.controlBarRight) {
-      this.ensureSyntheticSlotPosition(this.refs.controlBarRight, this.syntheticBtn);
+    // 9. Reposition dedicated button if Bilibili lazily inserted subtitle/volume anchors after mount
+    if (this.actionBtn && this.refs?.controlBarRight) {
+      this.ensureButtonSlotPosition(this.refs.controlBarRight, this.actionBtn);
     }
   }
 
@@ -268,7 +250,7 @@ export class SubtitleUIAdapter {
   }
 
   destroy(): void {
-    this.detachNativeButtonHooks();
+    this.detachNativeButtonObserver();
     this.removeDocumentOutsideClickListener();
 
     if (this.panelEl?.parentElement) {
@@ -276,176 +258,70 @@ export class SubtitleUIAdapter {
     }
     this.panelEl = null;
 
-    this.removeInjectedMenu();
-    this.removeSyntheticButton();
-    this.restoreForcedVisibleNativeButton();
+    this.removeDedicatedButton();
 
-    if (this.nativeBtn) {
-      this.nativeBtn.classList.remove(
-        'bili-autosub-btn-active',
-        'bili-autosub-has-injected-menu',
-        'bili-autosub-menu-open'
-      );
-      this.nativeBtn = null;
-    }
-
+    this.nativeBtn = null;
     this.refs = null;
     this.displayModeButtons.clear();
     this.pendingDownloadPair = null;
   }
 
-  private getHostButton(): HTMLElement | null {
-    return this.nativeBtn ?? this.syntheticBtn;
-  }
-
-  private mountIntoNativeButton(nativeBtn: HTMLElement): void {
-    // Seamless migration from synthetic button -> real native button
-    if (this.syntheticBtn) {
-      this.removeSyntheticButton();
+  private mountDedicatedButton(controlBarRight: HTMLElement): void {
+    if (!this.actionBtn) {
+      this.actionBtn = this.createDedicatedButton();
     }
 
-    // If switching from an older native button element (e.g. player re-created)
-    if (this.nativeBtn && this.nativeBtn !== nativeBtn) {
-      this.detachNativeButtonHooks();
-      this.removeInjectedMenu();
-      this.restoreForcedVisibleNativeButton();
-      this.nativeBtn.classList.remove(
-        'bili-autosub-btn-active',
-        'bili-autosub-has-injected-menu',
-        'bili-autosub-menu-open'
-      );
-    }
-
-    const isNewNativeBtn = this.nativeBtn !== nativeBtn;
-    this.nativeBtn = nativeBtn;
-
-    // Scenario B: Native button exists in DOM but is hidden -> force visible non-destructively
-    if (isElementHidden(nativeBtn)) {
-      nativeBtn.classList.add('bili-autosub-force-visible');
-      this.forcedVisibleNativeBtn = nativeBtn;
-    }
-
-    // Locate Bilibili's native menu container without altering existing items
-    const menuContainer = this.resolveOrCreateNativeMenuContainer(nativeBtn);
-    if (this.panelEl && this.panelEl.parentElement !== menuContainer) {
-      menuContainer.appendChild(this.panelEl);
-    }
-
-    if (isNewNativeBtn) {
-      this.attachNativeButtonHooks(nativeBtn);
-    }
-
-    this.syncPanelDivider();
-  }
-
-  private resolveOrCreateNativeMenuContainer(nativeBtn: HTMLElement): HTMLElement {
-    const nativeMenu = nativeBtn.querySelector<HTMLElement>(
-      '.bpx-player-ctrl-subtitle-menu:not(.bili-autosub-injected-menu)'
-    );
-    if (nativeMenu) {
-      // If we previously created an injected shell and Bilibili later mounted its real menu, clean up ours
-      if (this.injectedMenu) {
-        this.removeInjectedMenu();
-        nativeBtn.classList.remove('bili-autosub-has-injected-menu');
-      }
-      const nativeContent = nativeMenu.querySelector<HTMLElement>(
-        '.bpx-player-ctrl-subtitle-menu-content'
-      );
-      return nativeContent ?? nativeMenu;
-    }
-
-    if (this.injectedMenu && this.injectedMenu.parentElement === nativeBtn) {
-      const injectedContent = this.injectedMenu.querySelector<HTMLElement>(
-        '.bpx-player-ctrl-subtitle-menu-content'
-      );
-      if (injectedContent) return injectedContent;
-    }
-
-    // Native button shell exists without any menu DOM: inject a clean non-destructive menu wrapper
-    const menu = document.createElement('div');
-    menu.className = 'bpx-player-ctrl-subtitle-menu bili-autosub-injected-menu';
-
-    const content = document.createElement('div');
-    content.className = 'bpx-player-ctrl-subtitle-menu-content';
-    menu.appendChild(content);
-
-    nativeBtn.appendChild(menu);
-    nativeBtn.classList.add('bili-autosub-has-injected-menu');
-    this.injectedMenu = menu;
-
-    return content;
-  }
-
-  private mountWithSyntheticButton(controlBarRight: HTMLElement): void {
-    // Switching from native -> synthetic (e.g. SPA navigated to video player without native button)
-    if (this.nativeBtn) {
-      this.detachNativeButtonHooks();
-      this.removeInjectedMenu();
-      this.restoreForcedVisibleNativeButton();
-      this.nativeBtn.classList.remove(
-        'bili-autosub-btn-active',
-        'bili-autosub-has-injected-menu',
-        'bili-autosub-menu-open'
-      );
-      this.nativeBtn = null;
-    }
-
-    if (!this.syntheticBtn) {
-      this.syntheticBtn = this.createSyntheticButton();
-    }
-
-    if (this.syntheticBtn.parentElement !== controlBarRight) {
-      this.insertAtSubtitleSlot(controlBarRight, this.syntheticBtn);
+    if (this.actionBtn.parentElement !== controlBarRight) {
+      this.insertAtActionSlot(controlBarRight, this.actionBtn);
     } else {
-      this.ensureSyntheticSlotPosition(controlBarRight, this.syntheticBtn);
+      this.ensureButtonSlotPosition(controlBarRight, this.actionBtn);
     }
 
-    const menuContent = this.syntheticBtn.querySelector<HTMLElement>(
-      '.bpx-player-ctrl-subtitle-menu-content'
+    const menuContent = this.actionBtn.querySelector<HTMLElement>(
+      '.bili-autosub-menu-content'
     );
     if (menuContent && this.panelEl && this.panelEl.parentElement !== menuContent) {
       menuContent.appendChild(this.panelEl);
     }
-
-    this.syncPanelDivider();
   }
 
-  private createSyntheticButton(): HTMLElement {
+  private createDedicatedButton(): HTMLElement {
     const btn = document.createElement('div');
-    btn.className =
-      'bpx-player-ctrl-btn bpx-player-ctrl-subtitle bili-autosub-synthetic';
+    btn.className = 'bpx-player-ctrl-btn bili-autosub-btn';
     btn.setAttribute('role', 'button');
     btn.setAttribute('tabindex', '0');
-    btn.setAttribute('aria-label', '字幕');
+    btn.setAttribute('aria-label', '本地 AI 字幕');
+    btn.dataset.autosubRole = 'control-btn';
 
-    const iconWrap = document.createElement('div');
-    iconWrap.className = 'bpx-player-ctrl-btn-icon';
+    const trigger = document.createElement('div');
+    trigger.className = 'bili-autosub-btn-trigger';
+    trigger.appendChild(createAutoSubIconSvg());
 
-    const svgSpan = document.createElement('span');
-    svgSpan.className = 'bpx-common-svg-icon';
-    svgSpan.appendChild(createBilibiliSubtitleIconSvg());
-    iconWrap.appendChild(svgSpan);
+    const label = document.createElement('span');
+    label.className = 'bili-autosub-btn-text';
+    label.textContent = 'AI字幕';
+    trigger.appendChild(label);
 
     const menu = document.createElement('div');
-    menu.className = 'bpx-player-ctrl-subtitle-menu';
+    menu.className = 'bili-autosub-menu';
 
     const menuContent = document.createElement('div');
-    menuContent.className = 'bpx-player-ctrl-subtitle-menu-content';
+    menuContent.className = 'bili-autosub-menu-content';
     menu.appendChild(menuContent);
 
-    btn.appendChild(iconWrap);
+    btn.appendChild(trigger);
     btn.appendChild(menu);
 
-    btn.addEventListener('click', this.handleSyntheticBtnClick);
-    btn.addEventListener('keydown', this.handleSyntheticBtnKeydown);
+    btn.addEventListener('click', this.handleActionBtnClick);
+    btn.addEventListener('keydown', this.handleActionBtnKeydown);
     btn.addEventListener('mouseenter', this.handleHostMenuPositionSync);
     btn.addEventListener('focusin', this.handleHostMenuPositionSync);
 
     return btn;
   }
 
-  private findSubtitleSlotAnchor(controlBarRight: HTMLElement): HTMLElement | null {
-    for (const selector of SUBTITLE_SLOT_AFTER_SELECTORS) {
+  private findActionSlotAnchor(controlBarRight: HTMLElement): HTMLElement | null {
+    for (const selector of ACTION_BUTTON_AFTER_SELECTORS) {
       const anchor = controlBarRight.querySelector<HTMLElement>(selector);
       if (anchor && anchor.parentElement === controlBarRight) {
         return anchor;
@@ -454,59 +330,48 @@ export class SubtitleUIAdapter {
     return null;
   }
 
-  private ensureSyntheticSlotPosition(
+  private ensureButtonSlotPosition(
     controlBarRight: HTMLElement,
-    syntheticBtn: HTMLElement
+    actionBtn: HTMLElement
   ): void {
-    const anchor = this.findSubtitleSlotAnchor(controlBarRight);
-    if (anchor && syntheticBtn.nextElementSibling !== anchor) {
-      controlBarRight.insertBefore(syntheticBtn, anchor);
+    const anchor = this.findActionSlotAnchor(controlBarRight);
+    if (anchor && actionBtn.nextElementSibling !== anchor) {
+      controlBarRight.insertBefore(actionBtn, anchor);
     }
   }
 
-  private insertAtSubtitleSlot(
+  private insertAtActionSlot(
     controlBarRight: HTMLElement,
-    syntheticBtn: HTMLElement
+    actionBtn: HTMLElement
   ): void {
-    const anchor = this.findSubtitleSlotAnchor(controlBarRight);
+    const anchor = this.findActionSlotAnchor(controlBarRight);
     if (anchor) {
-      controlBarRight.insertBefore(syntheticBtn, anchor);
+      controlBarRight.insertBefore(actionBtn, anchor);
       return;
     }
-    controlBarRight.prepend(syntheticBtn);
+    controlBarRight.prepend(actionBtn);
   }
 
-  private removeSyntheticButton(): void {
-    if (!this.syntheticBtn) return;
-    this.syntheticBtn.removeEventListener('click', this.handleSyntheticBtnClick);
-    this.syntheticBtn.removeEventListener('keydown', this.handleSyntheticBtnKeydown);
-    this.syntheticBtn.removeEventListener('mouseenter', this.handleHostMenuPositionSync);
-    this.syntheticBtn.removeEventListener('focusin', this.handleHostMenuPositionSync);
-    if (this.syntheticBtn.parentElement) {
-      this.syntheticBtn.parentElement.removeChild(this.syntheticBtn);
+  private removeDedicatedButton(): void {
+    if (!this.actionBtn) return;
+    this.actionBtn.removeEventListener('click', this.handleActionBtnClick);
+    this.actionBtn.removeEventListener('keydown', this.handleActionBtnKeydown);
+    this.actionBtn.removeEventListener('mouseenter', this.handleHostMenuPositionSync);
+    this.actionBtn.removeEventListener('focusin', this.handleHostMenuPositionSync);
+    if (this.actionBtn.parentElement) {
+      this.actionBtn.parentElement.removeChild(this.actionBtn);
     }
-    this.syntheticBtn = null;
+    this.actionBtn = null;
   }
 
-  private removeInjectedMenu(): void {
-    if (!this.injectedMenu) return;
-    if (this.injectedMenu.parentElement) {
-      this.injectedMenu.parentElement.removeChild(this.injectedMenu);
-    }
-    this.injectedMenu = null;
-  }
+  private syncNativeSubtitleObserver(nativeBtn: HTMLElement | null): void {
+    if (this.nativeBtn === nativeBtn) return;
+    this.detachNativeButtonObserver();
+    this.nativeBtn = nativeBtn;
+    if (!nativeBtn) return;
 
-  private restoreForcedVisibleNativeButton(): void {
-    if (!this.forcedVisibleNativeBtn) return;
-    this.forcedVisibleNativeBtn.classList.remove('bili-autosub-force-visible');
-    this.forcedVisibleNativeBtn = null;
-  }
-
-  private attachNativeButtonHooks(nativeBtn: HTMLElement): void {
     this.prevNativeActive = this.isNativeSubtitleActive();
     nativeBtn.addEventListener('click', this.handleNativeContainerClick);
-    nativeBtn.addEventListener('mouseenter', this.handleHostMenuPositionSync);
-    nativeBtn.addEventListener('focusin', this.handleHostMenuPositionSync);
 
     if (typeof MutationObserver !== 'undefined') {
       this.nativeMutationObserver = new MutationObserver(() => {
@@ -527,11 +392,9 @@ export class SubtitleUIAdapter {
     }
   }
 
-  private detachNativeButtonHooks(): void {
+  private detachNativeButtonObserver(): void {
     if (this.nativeBtn) {
       this.nativeBtn.removeEventListener('click', this.handleNativeContainerClick);
-      this.nativeBtn.removeEventListener('mouseenter', this.handleHostMenuPositionSync);
-      this.nativeBtn.removeEventListener('focusin', this.handleHostMenuPositionSync);
     }
     if (this.nativeMutationObserver) {
       this.nativeMutationObserver.disconnect();
@@ -544,22 +407,6 @@ export class SubtitleUIAdapter {
   private readonly handleNativeContainerClick = (event: MouseEvent): void => {
     const target = event.target;
     if (!(target instanceof Element)) return;
-
-    // Ignore clicks inside our own panel
-    if (target.closest('.bili-autosub-panel')) return;
-
-    // Toggle menu on icon click when native button was forced visible without native tracks or has an injected menu
-    if (
-      this.nativeBtn &&
-      (this.nativeBtn.classList.contains('bili-autosub-has-injected-menu') ||
-        (this.nativeBtn.classList.contains('bili-autosub-force-visible') &&
-          !this.refs?.hasNativeSubtitle)) &&
-      !target.closest('.bpx-player-ctrl-subtitle-menu')
-    ) {
-      this.nativeBtn.classList.toggle('bili-autosub-menu-open');
-      this.clampMenuWithinPlayer();
-      return;
-    }
 
     // Ignore native close switches
     if (target.closest(NATIVE_CLOSE_SELECTOR)) {
@@ -582,13 +429,13 @@ export class SubtitleUIAdapter {
     }
   };
 
-  private readonly handleSyntheticBtnClick = (event: MouseEvent): void => {
+  private readonly handleActionBtnClick = (event: MouseEvent): void => {
     const target = event.target;
     if (target instanceof Element && target.closest('.bili-autosub-panel')) {
       return;
     }
     event.stopPropagation();
-    this.syntheticBtn?.classList.toggle('bili-autosub-menu-open');
+    this.actionBtn?.classList.toggle('bili-autosub-menu-open');
     this.clampMenuWithinPlayer();
   };
 
@@ -597,35 +444,27 @@ export class SubtitleUIAdapter {
   };
 
   /**
-   * Keeps the expanded subtitle menu horizontally inside the player container
-   * even on narrow windows where the CC button sits near the right edge.
+   * Keeps our expanded AutoSub menu horizontally inside the player container
+   * even on narrow windows where the button sits near the right edge.
    */
   private clampMenuWithinPlayer(allowDeferredRetry = true): void {
-    const hostBtn = this.getHostButton();
     const container = this.refs?.container;
-    if (!hostBtn || !container) return;
+    if (!this.actionBtn || !container) return;
 
-    const box = hostBtn.querySelector<HTMLElement>('.bpx-player-ctrl-subtitle-box');
-    const menu = hostBtn.querySelector<HTMLElement>('.bpx-player-ctrl-subtitle-menu');
+    const menu = this.actionBtn.querySelector<HTMLElement>('.bili-autosub-menu');
     if (!menu) return;
 
-    const shiftTarget = box ?? menu;
-    shiftTarget.style.setProperty('--bili-autosub-menu-shift-x', '0px');
     menu.style.setProperty('--bili-autosub-menu-shift-x', '0px');
 
     const containerRect = container.getBoundingClientRect();
     const menuRect = menu.getBoundingClientRect();
     if (containerRect.width <= 0 || menuRect.width <= 0) {
-      // Native Bilibili menus may become display:block after a short hover delay
       if (allowDeferredRetry && typeof window !== 'undefined') {
         if (typeof window.requestAnimationFrame === 'function') {
           window.requestAnimationFrame(() => {
             this.clampMenuWithinPlayer(false);
           });
         }
-        setTimeout(() => {
-          this.clampMenuWithinPlayer(false);
-        }, 180);
       }
       return;
     }
@@ -639,15 +478,11 @@ export class SubtitleUIAdapter {
     }
 
     if (shiftX !== 0) {
-      const shiftVal = `${Math.round(shiftX)}px`;
-      shiftTarget.style.setProperty('--bili-autosub-menu-shift-x', shiftVal);
-      if (shiftTarget !== menu) {
-        menu.style.setProperty('--bili-autosub-menu-shift-x', shiftVal);
-      }
+      menu.style.setProperty('--bili-autosub-menu-shift-x', `${Math.round(shiftX)}px`);
     }
   }
 
-  private readonly handleSyntheticBtnKeydown = (event: KeyboardEvent): void => {
+  private readonly handleActionBtnKeydown = (event: KeyboardEvent): void => {
     const target = event.target;
     if (target instanceof Element && target.closest('.bili-autosub-panel')) {
       return;
@@ -655,18 +490,20 @@ export class SubtitleUIAdapter {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       event.stopPropagation();
-      this.syntheticBtn?.classList.toggle('bili-autosub-menu-open');
+      this.actionBtn?.classList.toggle('bili-autosub-menu-open');
+      this.clampMenuWithinPlayer();
     } else if (event.key === 'Escape') {
-      this.syntheticBtn?.classList.remove('bili-autosub-menu-open');
+      this.actionBtn?.classList.remove('bili-autosub-menu-open');
     }
   };
 
   private readonly handleDocumentOutsideClick = (event: MouseEvent): void => {
-    const hostBtn = this.getHostButton();
-    if (!hostBtn || !hostBtn.classList.contains('bili-autosub-menu-open')) return;
+    if (!this.actionBtn || !this.actionBtn.classList.contains('bili-autosub-menu-open')) {
+      return;
+    }
     const target = event.target;
-    if (target instanceof Node && !hostBtn.contains(target)) {
-      hostBtn.classList.remove('bili-autosub-menu-open');
+    if (target instanceof Node && !this.actionBtn.contains(target)) {
+      this.actionBtn.classList.remove('bili-autosub-menu-open');
     }
   };
 
@@ -681,14 +518,6 @@ export class SubtitleUIAdapter {
     if (typeof document !== 'undefined') {
       document.removeEventListener('click', this.handleDocumentOutsideClick);
     }
-  }
-
-  private syncPanelDivider(): void {
-    if (!this.panelEl || !this.panelEl.parentElement) return;
-    const hasSiblingBefore = Array.from(this.panelEl.parentElement.children).some(
-      (child) => child !== this.panelEl
-    );
-    this.panelEl.classList.toggle('bili-autosub-has-divider', hasSiblingBefore);
   }
 
   private ensureSelectOptionValue(select: HTMLSelectElement, value: string): void {

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "BiliWeb AutoSub - Bilibili 本地AI字幕与翻译",
   "version": "1.0.0",
-  "description": "纯本地语音识别生成 Bilibili 视频字幕，自动检测语种并本地翻译为浏览器默认语言，无缝复用原生字幕按钮。",
+  "description": "纯本地语音识别生成 Bilibili 视频字幕，自动检测语种并本地翻译为浏览器默认语言，播放器控制栏独立 AI 字幕按钮，与原生字幕互斥兼容。",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",

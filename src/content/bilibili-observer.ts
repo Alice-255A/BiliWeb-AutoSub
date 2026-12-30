@@ -115,6 +115,7 @@ function isDanmakuOrOwnMutation(mutation: MutationRecord): boolean {
   if (!(target instanceof Element)) return false;
 
   if (
+    target.closest('.bili-autosub-btn') ||
     target.closest('.bili-autosub-panel') ||
     target.closest('.bili-autosub-overlay') ||
     target.closest('.bpx-player-dm-wrap') ||
@@ -275,16 +276,16 @@ export class BilibiliObserver {
 
     const nativeSubtitleBtn =
       controlBarRight.querySelector<HTMLElement>(
-        '.bpx-player-ctrl-btn.bpx-player-ctrl-subtitle:not(.bili-autosub-synthetic)'
+        '.bpx-player-ctrl-btn.bpx-player-ctrl-subtitle'
       ) ??
       controlBarRight.querySelector<HTMLElement>(
-        '.bpx-player-ctrl-subtitle:not(.bili-autosub-synthetic)'
+        '.bpx-player-ctrl-subtitle'
       ) ??
       container.querySelector<HTMLElement>(
-        '.bpx-player-ctrl-btn.bpx-player-ctrl-subtitle:not(.bili-autosub-synthetic)'
+        '.bpx-player-ctrl-btn.bpx-player-ctrl-subtitle'
       ) ??
       container.querySelector<HTMLElement>(
-        '.bpx-player-ctrl-subtitle:not(.bili-autosub-synthetic)'
+        '.bpx-player-ctrl-subtitle'
       );
 
     const video =
@@ -327,7 +328,7 @@ export class BilibiliObserver {
 
     let nativeCtrlCount = 0;
     for (const child of Array.from(refs.controlBarRight.children)) {
-      if (!child.classList.contains('bili-autosub-synthetic')) {
+      if (!child.classList.contains('bili-autosub-btn')) {
         nativeCtrlCount++;
       }
     }

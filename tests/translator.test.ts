@@ -139,7 +139,7 @@ describe('LocalTranslationCoordinator', () => {
       availability: vi.fn<ChromeTranslatorApi['availability']>(async () => 'unavailable'),
       create: vi.fn<ChromeTranslatorApi['create']>(),
     };
-    const nllbTranslate = vi.fn(async ({ text }: { text: string }) => `NLLB:${text}`);
+    const nllbTranslate = vi.fn(async ({ text }: { text: string }) => `NLLB译文:${text.length}`);
     const nllbBackend: NllbTranslateBackend = {
       translate: nllbTranslate,
     };
@@ -164,7 +164,7 @@ describe('LocalTranslationCoordinator', () => {
 
     expect(res.skipped).toBe(false);
     expect(res.engine).toBe('local-nllb');
-    expect(res.translatedText).toBe('NLLB:今日はいい天気ですね');
+    expect(res.translatedText).toBe('NLLB译文:10');
     expect(chromeApi.create).not.toHaveBeenCalled();
     expect(createNllbBackend).toHaveBeenCalledTimes(1);
     expect(nllbTranslate).toHaveBeenCalledTimes(1);
@@ -382,5 +382,56 @@ describe('LocalTranslationCoordinator', () => {
       hits: 0,
       misses: 0,
     });
+  });
+
+  it('normalizes Traditional Chinese characters to Simplified Chinese when target is zh-Hans across all engines', async () => {
+    const chromeApi: ChromeTranslatorApi = {
+      availability: vi.fn<ChromeTranslatorApi['availability']>(async () => 'available'),
+      create: vi.fn<ChromeTranslatorApi['create']>(async () => ({
+        translate: vi.fn(async () => '這是一個實際體驗與學習問題，請聯繫我們。'),
+      })),
+    };
+    const nllbTranslate = vi.fn(async () => '這個動畫與經濟歷史的翻譯非常準確，衞生與頭髮乾淨。');
+
+    const coordinator = new LocalTranslationCoordinator({
+      getChromeTranslator: () => chromeApi,
+      createNllbBackend: () => ({ translate: nllbTranslate }),
+    });
+
+    // Chrome Built-in output normalized to pure Simplified Chinese
+    const chromeRes = await coordinator.translate({
+      text: 'This is a real experience',
+      sourceLang: 'en',
+      targetLang: 'zh-Hans',
+      settings: mergeSettings({ translationEnabled: true, translationEngine: 'auto' }),
+    });
+    expect(chromeRes.translatedText).toBe('这是一个实际体验与学习问题，请联系我们。');
+
+    // NLLB-200 output normalized to pure Simplified Chinese
+    const nllbRes = await coordinator.translate({
+      text: 'Accurate translation',
+      sourceLang: 'ja',
+      targetLang: 'zh-Hans',
+      settings: mergeSettings({ translationEnabled: true, translationEngine: 'local-nllb' }),
+    });
+    expect(nllbRes.translatedText).toBe('这个动画与经济历史的翻译非常准确，卫生与头发干净。');
+
+    // Target zh-Hant must preserve Traditional Chinese untouched
+    const hantRes = await coordinator.translate({
+      text: 'Keep Traditional',
+      sourceLang: 'en',
+      targetLang: 'zh-Hant',
+      settings: mergeSettings({ translationEnabled: true, translationEngine: 'auto' }),
+    });
+    expect(hantRes.translatedText).toBe('這是一個實際體驗與學習問題，請聯繫我們。');
+
+    // Fast local zh-Hant -> zh-Hans conversion without calling external translation models
+    const localConvert = await coordinator.translate({
+      text: '你們打算說什麼？開啟快樂生活',
+      sourceLang: 'zh-Hant',
+      targetLang: 'zh-Hans',
+      settings: mergeSettings({ translationEnabled: true, translationEngine: 'auto' }),
+    });
+    expect(localConvert.translatedText).toBe('你们打算说什么？开启快乐生活');
   });
 });

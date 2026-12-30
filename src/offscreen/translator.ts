@@ -1,3 +1,4 @@
+import { normalizeSubtitleTextForLanguage } from '@/shared/chinese-script';
 import {
   normalizeLanguageCode,
   shouldTranslateLanguage,
@@ -440,6 +441,24 @@ export class LocalTranslationCoordinator {
       };
     }
 
+    // Fast path: Traditional Chinese -> Simplified Chinese via local OpenCC (0ms, zero model cost)
+    if (src === 'zh-Hant' && tgt === 'zh-Hans') {
+      const simplified = normalizeSubtitleTextForLanguage(trimmed, 'zh-Hans').trim();
+      if (simplified) {
+        this.cache.set(cacheKey, {
+          translatedText: simplified,
+          engine: 'chrome-builtin',
+        });
+        return {
+          translatedText: simplified,
+          engine: 'chrome-builtin',
+          skipped: false,
+          fromCache: false,
+          downloadNeeded: null,
+        };
+      }
+    }
+
     const enginePref = req.settings.translationEngine;
     let downloadNeeded: { sourceLang: string; targetLang: string } | null = null;
     let tier1Error: string | undefined;
@@ -463,7 +482,8 @@ export class LocalTranslationCoordinator {
               chromeSrc,
               chromeTgt
             );
-            const translatedText = (await instance.translate(trimmed)).trim();
+            const rawTranslated = (await instance.translate(trimmed)).trim();
+            const translatedText = normalizeSubtitleTextForLanguage(rawTranslated, tgt);
             if (translatedText) {
               this.cache.set(cacheKey, {
                 translatedText,
@@ -491,7 +511,10 @@ export class LocalTranslationCoordinator {
                   text: trimmed,
                 });
                 if (bridgeRes.ok && bridgeRes.translatedText?.trim()) {
-                  const translatedText = bridgeRes.translatedText.trim();
+                  const translatedText = normalizeSubtitleTextForLanguage(
+                    bridgeRes.translatedText.trim(),
+                    tgt
+                  );
                   this.cache.set(cacheKey, {
                     translatedText,
                     engine: 'chrome-builtin',
@@ -557,7 +580,10 @@ export class LocalTranslationCoordinator {
               text: trimmed,
             });
             if (bridgeRes.ok && bridgeRes.translatedText?.trim()) {
-              const translatedText = bridgeRes.translatedText.trim();
+              const translatedText = normalizeSubtitleTextForLanguage(
+                bridgeRes.translatedText.trim(),
+                tgt
+              );
               this.cache.set(cacheKey, {
                 translatedText,
                 engine: 'chrome-builtin',
@@ -611,7 +637,7 @@ export class LocalTranslationCoordinator {
       }
 
       try {
-        const translatedText = (
+        const rawTranslated = (
           await backend.translate({
             text: trimmed,
             sourceLang: src,
@@ -619,6 +645,7 @@ export class LocalTranslationCoordinator {
             settings: req.settings,
           })
         ).trim();
+        const translatedText = normalizeSubtitleTextForLanguage(rawTranslated, tgt);
 
         if (translatedText) {
           this.cache.set(cacheKey, {

@@ -94,7 +94,7 @@ function renderStatus(status: EngineStatus, state: ActiveTabState): void {
 
   const metaParts: string[] = [];
   if (state.isBilibiliVideo) {
-    metaParts.push(state.hasNativeSubtitle ? '原生字幕：可用(兼容)' : '原生字幕：无(已补全按钮)');
+    metaParts.push(state.hasNativeSubtitle ? '原生字幕：可用(互斥兼容)' : '原生字幕：无');
   }
   const targetLang = resolveTargetLanguage(
     state.settings.targetLanguage,

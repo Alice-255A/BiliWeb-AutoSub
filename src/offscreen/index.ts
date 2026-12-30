@@ -1,3 +1,4 @@
+import { toSimplifiedChinese } from '@/shared/chinese-script';
 import { resolveTargetLanguage, shouldTranslateLanguage } from '@/shared/languages';
 import { deleteLocalOpfsModel, listLocalOpfsModels } from '@/shared/opfs-models';
 import {
@@ -34,6 +35,7 @@ interface QueuedJob {
   tabId?: number;
   videoKey: string;
   cancelled: boolean;
+  cancel?: () => void;
   run: (isCancelled: () => boolean) => Promise<void>;
 }
 
@@ -271,10 +273,17 @@ async function drainTranslationQueue(): Promise<void> {
       activeTranslationTabId = next.tabId;
 
       try {
-        await next.run(() => next.cancelled);
+        const cancelPromise = new Promise<void>((resolve) => {
+          next.cancel = resolve;
+        });
+        await Promise.race([
+          next.run(() => next.cancelled),
+          cancelPromise,
+        ]);
       } catch {
         // Translation failures must never break ASR subtitle rendering
       } finally {
+        next.cancel = undefined;
         if (activeTranslationJob === next) {
           activeTranslationJob = null;
         }
@@ -302,6 +311,9 @@ function cancelTranslationJobs(tabId?: number, videoKey?: string): void {
 
   if (activeTranslationJob && matches(activeTranslationJob)) {
     activeTranslationJob.cancelled = true;
+    activeTranslationJob.cancel?.();
+    // Dispose any in-flight NLLB download from the cancelled tab/video so subsequent tabs never stall
+    translator.disposeNllb();
   }
 }
 
@@ -515,12 +527,22 @@ async function runTranscriptionPipeline(params: {
     if (isCancelled()) return;
     const raw = rawCues[i];
     const cueLang = raw.detectedLang || detectedLanguage;
+    // Whisper frequently mixes Traditional Chinese characters into Mandarin (<|zh|>) transcripts;
+    // normalize to Simplified Chinese unless the user explicitly opted into Traditional Chinese.
+    const shouldSimplifyOriginal =
+      cueLang === 'zh-Hans' &&
+      settings.sourceLanguage !== 'zh-Hant' &&
+      effectiveTarget !== 'zh-Hant';
+    const originalText = shouldSimplifyOriginal
+      ? toSimplifiedChinese(raw.text)
+      : raw.text;
+
     const cue: SubtitleCue = {
       id: `${videoKey}:${Math.round(raw.startTime * 1000)}:${i}`,
       videoKey,
       startTime: raw.startTime,
       endTime: raw.endTime,
-      originalText: raw.text,
+      originalText,
       detectedLang: cueLang,
       createdAt: now,
     };
@@ -533,7 +555,7 @@ async function runTranscriptionPipeline(params: {
       )
     ) {
       // Attach instant LRU cache hits synchronously; queue uncached lines asynchronously
-      const cached = translator.getCachedTranslation(cueLang, effectiveTarget, raw.text);
+      const cached = translator.getCachedTranslation(cueLang, effectiveTarget, originalText);
       if (cached) {
         cue.translatedText = cached.translatedText;
         cue.targetLang = effectiveTarget;
@@ -542,7 +564,7 @@ async function runTranscriptionPipeline(params: {
       } else {
         cuesNeedingTranslation.push({
           id: cue.id,
-          text: raw.text,
+          text: originalText,
           sourceLang: cueLang,
         });
       }
