@@ -717,6 +717,42 @@ describe('SubtitleUIAdapter', () => {
     );
     expect(metaEl.hidden).toBe(false);
     expect(metaEl.textContent).toBe('暂无可导出的本地识别字幕');
+    expect(metaEl.classList.contains('is-error')).toBe(true);
+
+    // Transitioning from error to downloading/loading/running must clear .is-error class
+    adapter.update(
+      mergeSettings({ enabled: true }),
+      { phase: 'loading', backend: 'webgpu', asrDtypeLabel: 'FP32+Q4' },
+      'zh-CN'
+    );
+    expect(metaEl.hidden).toBe(false);
+    expect(metaEl.classList.contains('is-error')).toBe(false);
+
+    // Running status with background translation download shows non-intrusive progress in meta
+    // and download pack button shows live downloading feedback
+    adapter.update(
+      mergeSettings({ enabled: true }),
+      {
+        phase: 'running',
+        backend: 'webgpu',
+        asrDtypeLabel: 'FP32+Q4',
+        detectedLanguage: 'ja',
+        effectiveTargetLanguage: 'zh-Hans',
+        bufferedUntilSec: 45,
+        translationDownloadProgress: 38,
+        translationDownloadNeeded: { sourceLang: 'ja', targetLang: 'zh-Hans' },
+        translationPackDownloading: true,
+        translationPackProgress: 62,
+      },
+      'zh-CN'
+    );
+    const dlBtn = actionBtn.querySelector<HTMLButtonElement>(
+      '[data-autosub-role="download-pack-btn"]'
+    )!;
+    expect(metaEl.textContent).toContain('翻译模型下载 38%');
+    expect(dlBtn.disabled).toBe(true);
+    expect(dlBtn.textContent).toContain('正在下载离线翻译包');
+    expect(dlBtn.textContent).toContain('62%');
   });
 
   it('repositions standalone AI button before volume control when Bilibili appends volume after initial mount', () => {

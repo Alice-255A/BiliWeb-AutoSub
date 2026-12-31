@@ -38,6 +38,7 @@ interface PendingPageRequest {
   waitForFinal: boolean;
   timeoutMs: number;
   timer: ReturnType<typeof setTimeout>;
+  onProgress?: (progress: number) => void;
   resolve: (result: PageTranslatorBridgeResult) => void;
 }
 
@@ -240,10 +241,19 @@ export class AudioCoordinator {
         flushBuffered: true,
       });
       this.startMseFallbackMonitor();
+    } else if (this.active && this.captureMode === 'mse') {
+      this.setAudioMode('none');
+      this.postToMain({
+        source: BILI_AUTOSUB_BRIDGE_SOURCE,
+        direction: 'content-to-main',
+        type: 'SET_CAPTURE_ACTIVE',
+        active: true,
+        flushBuffered: true,
+      });
     }
   }
 
-  replayBufferedMse(): void {
+  replayBufferedMse(minStartTimeSec?: number): void {
     if (this.destroyed || !this.active || this.captureMode === 'stream') return;
     this.seenMseKeys.clear();
     this.postToMain({
@@ -252,7 +262,14 @@ export class AudioCoordinator {
       type: 'SET_CAPTURE_ACTIVE',
       active: true,
       flushBuffered: true,
+      ...(typeof minStartTimeSec === 'number' && Number.isFinite(minStartTimeSec)
+        ? { minStartTimeSec: Math.max(0, minStartTimeSec - 5) }
+        : {}),
     });
+  }
+
+  resetMseDecodeFailures(): void {
+    this.mseDecodeFailures = 0;
   }
 
   async handleMseDecodeFailure(): Promise<boolean> {
@@ -315,7 +332,8 @@ export class AudioCoordinator {
 
   requestPageTranslatorPrepare(
     sourceLang: string,
-    targetLang: string
+    targetLang: string,
+    onProgress?: (progress: number) => void
   ): Promise<{ ok: boolean; availability?: string; error?: string }> {
     return this.sendPageBridgeRequest(
       (requestId) => ({
@@ -327,7 +345,8 @@ export class AudioCoordinator {
         targetLang,
       }),
       true,
-      120000
+      120000,
+      onProgress
     ).then((res) => ({
       ok: res.ok,
       availability: res.availability,
@@ -407,7 +426,8 @@ export class AudioCoordinator {
   private sendPageBridgeRequest(
     buildMsg: (requestId: string) => ContentToMainMessage,
     waitForFinal: boolean,
-    timeoutMs: number
+    timeoutMs: number,
+    onProgress?: (progress: number) => void
   ): Promise<PageTranslatorBridgeResult> {
     if (this.destroyed || typeof window === 'undefined') {
       return Promise.resolve({
@@ -430,6 +450,7 @@ export class AudioCoordinator {
         waitForFinal,
         timeoutMs,
         timer,
+        onProgress,
         resolve,
       });
 
@@ -467,7 +488,7 @@ export class AudioCoordinator {
 
         this.receivedMseSegment = true;
         this.clearMseFallbackMonitor();
-        if (this.streamRunning) {
+        if (this.streamRunning || this.streamRetryTimer !== null) {
           this.stopStreamCapture();
         }
         this.setAudioMode('mse');
@@ -511,6 +532,7 @@ export class AudioCoordinator {
           typeof msg.progress === 'number' &&
           msg.progress < 100
         ) {
+          pending.onProgress?.(msg.progress);
           clearTimeout(pending.timer);
           pending.timer = setTimeout(() => {
             this.pendingPageRequests.delete(msg.requestId);
@@ -594,10 +616,14 @@ export class AudioCoordinator {
 
     this.streamStarting = true;
     let audioCtx: AudioContext | null = null;
+    let stream: MediaStream | null = null;
 
     try {
-      const stream = captureFn.call(videoEl);
+      stream = captureFn.call(videoEl);
       if (stream.getAudioTracks().length === 0) {
+        stream.getTracks().forEach((t) => {
+          try { t.stop(); } catch { /* ignore */ }
+        });
         this.streamStarting = false;
         // Retry briefly when metadata/audio track is not attached yet
         if (this.streamRetryCount < 6 && !this.destroyed && this.active) {
@@ -663,6 +689,11 @@ export class AudioCoordinator {
       this.setAudioMode('stream');
     } catch {
       this.streamStarting = false;
+      if (stream) {
+        stream.getTracks().forEach((t) => {
+          try { t.stop(); } catch { /* ignore */ }
+        });
+      }
       if (audioCtx) {
         await audioCtx.close().catch(() => {});
       }

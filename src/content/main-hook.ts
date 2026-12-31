@@ -240,12 +240,20 @@ function initMainHook(): void {
     }
   }
 
-  function flushAllRingBuffers(): void {
-    // Prefer the most recently created audio SourceBuffer that has buffered segments
+  function flushAllRingBuffers(minStartTimeSec?: number): void {
+    // Prefer the most recently created audio SourceBuffer that has buffered segments.
+    // When replaying mid-playback (e.g. model/backend/precision switch), skip already-passed
+    // segments far behind the playhead so offscreen immediately transcribes the current scene!
+    const cutoff =
+      typeof minStartTimeSec === 'number' && Number.isFinite(minStartTimeSec) && minStartTimeSec > 0
+        ? minStartTimeSec
+        : 0;
     for (let i = trackedStates.length - 1; i >= 0; i--) {
       const state = trackedStates[i];
       if (state.ringBuffer.length === 0) continue;
       for (const seg of state.ringBuffer) {
+        const segEnd = seg.startTimeSec + Math.max(0, seg.durationSec);
+        if (cutoff > 0 && segEnd < cutoff) continue;
         emitAudioSegment(seg);
       }
       return;
@@ -342,7 +350,7 @@ function initMainHook(): void {
     }
 
     const mediaInfo = parseMediaSegment(bytes, state.initInfo);
-    const hasExplicitTfdt = Boolean(mediaInfo && mediaInfo.baseMediaDecodeTime > 0);
+    const hasExplicitTfdt = Boolean(mediaInfo?.hasTfdt);
     const rawStartSec = hasExplicitTfdt
       ? mediaInfo!.startTimeSec
       : state.seq === 0
@@ -873,7 +881,7 @@ function initMainHook(): void {
             });
           }
           if (msg.flushBuffered) {
-            flushAllRingBuffers();
+            flushAllRingBuffers(msg.minStartTimeSec);
           }
         }
         break;

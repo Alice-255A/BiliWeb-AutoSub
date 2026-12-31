@@ -385,6 +385,12 @@ function createProgressEmitter(requestId: string | undefined, modelId: string) {
       return;
     }
 
+    // Ignore progress emissions during tiny JSON metadata loads (< 1 MB)
+    // so the UI doesn't flash 99% -> 0% before the actual .onnx weights start streaming.
+    if (file && !/\.(onnx|onnx_data)$/i.test(file)) {
+      return;
+    }
+
     if (file) {
       const prev = fileTotals.get(file) ?? { loaded: 0, total: 0 };
       if (status === 'progress' && 'loaded' in info && 'total' in info) {
@@ -515,6 +521,7 @@ async function loadWhisperModel(
     }
 
     // Step 1: Load AutoProcessor trying primary host first, then automatic mirror fallback.
+    // Omit progress_callback here so tiny metadata JSONs don't flash the progress bar 0% -> 99% -> 0%.
     let processor: Awaited<ReturnType<typeof AutoProcessor.from_pretrained>> | null = null;
     let workingHost = hostCandidates[0];
     let lastProcErr: unknown = null;
@@ -522,9 +529,7 @@ async function loadWhisperModel(
     for (const host of hostCandidates) {
       try {
         applyModelHostEnv(settings, modelId, isOpfs ? undefined : host);
-        processor = await AutoProcessor.from_pretrained(modelId, {
-          progress_callback: progressCallback,
-        });
+        processor = await AutoProcessor.from_pretrained(modelId);
         workingHost = host;
         break;
       } catch (err) {
@@ -584,8 +589,8 @@ async function loadWhisperModel(
       });
 
       for (const candidate of dtypeCandidates) {
-        const attemptProgress = createProgressEmitter(requestId, modelId);
         for (const host of orderedHosts) {
+          const attemptProgress = createProgressEmitter(requestId, modelId);
           try {
             applyModelHostEnv(settings, modelId, isOpfs ? undefined : host);
             model = (await WhisperForConditionalGeneration.from_pretrained(modelId, {

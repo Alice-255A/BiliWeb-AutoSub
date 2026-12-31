@@ -80,10 +80,18 @@ async function readNestedFile(
 
 async function measureDirectory(
   dir: FileSystemDirectoryHandle
-): Promise<{ fileCount: number; totalBytes: number; hasWeights: boolean }> {
+): Promise<{
+  fileCount: number;
+  totalBytes: number;
+  hasEncoder: boolean;
+  hasDecoder: boolean;
+  hasWeights: boolean;
+}> {
   let fileCount = 0;
   let totalBytes = 0;
-  let hasWeights = false;
+  let hasEncoder = false;
+  let hasDecoder = false;
+  let anyOnnx = false;
 
   const iterable = dir as unknown as {
     values(): AsyncIterableIterator<FileSystemHandle>;
@@ -95,18 +103,21 @@ async function measureDirectory(
       fileCount++;
       totalBytes += file.size;
       if (/\.(onnx|onnx_data)$/i.test(handle.name)) {
-        hasWeights = true;
+        anyOnnx = true;
+        if (/encoder/i.test(handle.name)) hasEncoder = true;
+        if (/decoder/i.test(handle.name)) hasDecoder = true;
       }
     } else if (handle.kind === 'directory') {
       const sub = await measureDirectory(handle as FileSystemDirectoryHandle);
       fileCount += sub.fileCount;
       totalBytes += sub.totalBytes;
-      if (sub.hasWeights) {
-        hasWeights = true;
-      }
+      if (sub.hasEncoder) hasEncoder = true;
+      if (sub.hasDecoder) hasDecoder = true;
+      if (sub.hasWeights) anyOnnx = true;
     }
   }
-  return { fileCount, totalBytes, hasWeights };
+  const hasWeights = hasEncoder && hasDecoder ? true : !hasEncoder && !hasDecoder && anyOnnx;
+  return { fileCount, totalBytes, hasEncoder, hasDecoder, hasWeights };
 }
 
 export async function clearLocalModelDir(modelId: string): Promise<void> {

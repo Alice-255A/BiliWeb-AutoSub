@@ -400,10 +400,15 @@
   transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 
-.bili-autosub-download-btn:hover {
+.bili-autosub-download-btn:hover:not(:disabled) {
   background: rgba(251, 114, 153, 0.3);
   border-color: #fb7299;
   color: #ffffff;
+}
+
+.bili-autosub-download-btn:disabled {
+  opacity: 0.7;
+  cursor: wait;
 }
 
 /* Collapsible Advanced & Tools Section */

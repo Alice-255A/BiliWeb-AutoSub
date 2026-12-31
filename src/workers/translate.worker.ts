@@ -264,6 +264,10 @@ function createProgressEmitter(id?: string) {
       return;
     }
 
+    if (file && !/\.(onnx|onnx_data)$/i.test(file)) {
+      return;
+    }
+
     if (file) {
       const prev = fileTotals.get(file) ?? { loaded: 0, total: 0 };
       if (status === 'progress' && 'loaded' in info && 'total' in info) {
@@ -349,7 +353,12 @@ async function ensureTranslatorLoaded(
   settings: ExtensionSettings,
   requestId?: string
 ): Promise<TranslationPipeline> {
-  const key = `${settings.modelHost}|${settings.customModelHostUrl}|${settings.asrBackend}`;
+  // NLLB always runs on WASM (except OPFS WebGPU fallback); ignore Whisper's asrBackend changes
+  // for remote hosts so switching Whisper WebGPU <-> WASM never reloads the 853MB NLLB model!
+  const key =
+    settings.modelHost === 'local-opfs'
+      ? `${settings.modelHost}|${settings.customModelHostUrl}|${settings.asrBackend}`
+      : `${settings.modelHost}|${settings.customModelHostUrl}`;
   if (loadedPipeline && loadedHostKey === key) {
     return loadedPipeline;
   }
@@ -390,8 +399,10 @@ async function ensureTranslatorLoaded(
     let lastError: unknown = null;
 
     for (const attempt of attempts) {
-      const progressCallback = createProgressEmitter(requestId);
+      let lastEmitter = createProgressEmitter(requestId);
       for (const host of hostCandidates) {
+        const progressCallback = createProgressEmitter(requestId);
+        lastEmitter = progressCallback;
         try {
           applyModelHostEnv(settings, isOpfs ? undefined : host);
           instance = await pipeline('translation', NLLB_TRANSLATION_MODEL_ID, {
@@ -406,7 +417,7 @@ async function ensureTranslatorLoaded(
         }
       }
       if (instance) {
-        progressCallback({
+        lastEmitter({
           status: 'ready',
           task: 'translation',
           model: NLLB_TRANSLATION_MODEL_ID,

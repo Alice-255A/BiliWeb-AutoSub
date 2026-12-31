@@ -480,4 +480,77 @@ describe('LocalTranslationCoordinator', () => {
     expect(second.translatedText).toBe('NLLB译文');
     expect(nllbTranslate).toHaveBeenCalledTimes(1);
   });
+
+  it('evicts broken Chrome Translator instances on error and serves OpenCC fast path across all engine prefs', async () => {
+    let callCount = 0;
+    const destroySpy = vi.fn();
+    const chromeApi: ChromeTranslatorApi = {
+      availability: vi.fn<ChromeTranslatorApi['availability']>(async () => 'readily' as unknown as 'available'),
+      create: vi.fn<ChromeTranslatorApi['create']>(async () => {
+        callCount++;
+        const currentCall = callCount;
+        return {
+          destroy: destroySpy,
+          translate: vi.fn(async (text: string) => {
+            if (currentCall === 1) {
+              throw new Error('Translator session destroyed');
+            }
+            return `恢复译文:${text}`;
+          }),
+        };
+      }),
+    };
+
+    const coordinator = new LocalTranslationCoordinator({
+      getChromeTranslator: () => chromeApi,
+    });
+
+    // Legacy 'readily' availability normalizes to 'available'
+    expect(await coordinator.checkChromeAvailability('en', 'zh-Hans')).toBe('available');
+
+    // First call hits broken session -> fails & evicts instance
+    const failed = await coordinator.translate({
+      text: 'Hello recovery',
+      sourceLang: 'en',
+      targetLang: 'zh-Hans',
+      settings: mergeSettings({ translationEnabled: true, translationEngine: 'chrome-builtin' }),
+    });
+    expect(failed.translatedText).toBeUndefined();
+    expect(destroySpy).toHaveBeenCalledTimes(1);
+
+    // Second call recreates fresh instance and succeeds!
+    const recovered = await coordinator.translate({
+      text: 'Hello recovery',
+      sourceLang: 'en',
+      targetLang: 'zh-Hans',
+      settings: mergeSettings({ translationEnabled: true, translationEngine: 'chrome-builtin' }),
+    });
+    expect(recovered.translatedText).toBe('恢复译文:Hello recovery');
+    expect(chromeApi.create).toHaveBeenCalledTimes(2);
+
+    // OpenCC zh-Hant -> zh-Hans fast path hits cache cleanly under local-nllb mode too
+    const nllbSettings = mergeSettings({
+      translationEnabled: true,
+      translationEngine: 'local-nllb',
+    });
+    const openCcFirst = await coordinator.translate({
+      text: '繁體中文測試',
+      sourceLang: 'zh-Hant',
+      targetLang: 'zh-Hans',
+      settings: nllbSettings,
+    });
+    expect(openCcFirst.translatedText).toBe('繁体中文测试');
+    expect(openCcFirst.fromCache).toBe(false);
+    const openCcSecond = await coordinator.translate({
+      text: '繁體中文測試',
+      sourceLang: 'zh-Hant',
+      targetLang: 'zh-Hans',
+      settings: nllbSettings,
+    });
+    expect(openCcSecond.translatedText).toBe('繁体中文测试');
+    expect(openCcSecond.fromCache).toBe(true);
+    expect(
+      coordinator.getCachedTranslation('zh-Hant', 'zh-Hans', '繁體中文測試', 'local-nllb')
+    ).toBeDefined();
+  });
 });

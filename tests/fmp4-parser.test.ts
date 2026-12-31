@@ -522,4 +522,39 @@ describe('fmp4-parser', () => {
     expect(parsedEvil!.startTimeSec).toBeCloseTo(1.0, 6);
     expect(Number.isFinite(parsedEvil!.durationSec)).toBe(true);
   });
+
+  it('distinguishes explicit tfdt=0 from missing tfdt and ignores non-matching trackId trafs', () => {
+    const audioInit: InitSegmentInfo = {
+      timescale: 48000,
+      defaultSampleDuration: 1024,
+      trackId: 2,
+    };
+
+    // Segment with explicit tfdt === 0 (e.g. seeking back to 00:00)
+    const segZero = makeBox(
+      'moof',
+      makeBox('traf', makeTfhd(2), makeTfdt(0, 0), makeTrun({ sampleCount: 10 }))
+    );
+    const parsedZero = parseMediaSegment(segZero, audioInit);
+    expect(parsedZero).not.toBeNull();
+    expect(parsedZero!.hasTfdt).toBe(true);
+    expect(parsedZero!.baseMediaDecodeTime).toBe(0);
+    expect(parsedZero!.startTimeSec).toBe(0);
+
+    // Segment without tfdt box
+    const segNoTfdt = makeBox(
+      'moof',
+      makeBox('traf', makeTfhd(2), makeTrun({ sampleCount: 10 }))
+    );
+    const parsedNoTfdt = parseMediaSegment(segNoTfdt, audioInit);
+    expect(parsedNoTfdt).not.toBeNull();
+    expect(parsedNoTfdt!.hasTfdt).toBe(false);
+
+    // Video-only moof (trackId=1) must NOT silently fall back when audioInit targets trackId=2
+    const videoOnlyMoof = makeBox(
+      'moof',
+      makeBox('traf', makeTfhd(1), makeTfdt(0, 900000), makeTrun({ sampleCount: 30 }))
+    );
+    expect(parseMediaSegment(videoOnlyMoof, audioInit)).toBeNull();
+  });
 });

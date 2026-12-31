@@ -88,6 +88,23 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function normalizeChromeAvailability(
+  raw?: string
+): 'available' | 'downloadable' | 'downloading' | 'unavailable' {
+  switch (raw) {
+    case 'available':
+    case 'readily':
+      return 'available';
+    case 'downloadable':
+    case 'after-download':
+      return 'downloadable';
+    case 'downloading':
+      return 'downloading';
+    default:
+      return 'unavailable';
+  }
+}
+
 function getChromeTranslatorGlobal(): ChromeTranslatorGlobal | null {
   const win = window as unknown as { Translator?: ChromeTranslatorGlobal };
   return win.Translator ?? null;
@@ -142,10 +159,12 @@ async function detectEnvironment(): Promise<void> {
     try {
       const api = getChromeTranslatorGlobal()!;
       const probeSrc = browserLanguage === 'en' ? 'ja' : 'en';
-      const avail = await api.availability({
-        sourceLanguage: probeSrc,
-        targetLanguage: toChromeTranslatorCode(browserLanguage),
-      });
+      const avail = normalizeChromeAvailability(
+        await api.availability({
+          sourceLanguage: probeSrc,
+          targetLanguage: toChromeTranslatorCode(browserLanguage),
+        })
+      );
       if (avail === 'available') {
         elEnvChromeTranslator.textContent = 'Chrome 内置翻译：可用';
         elEnvChromeTranslator.classList.add('ok');
@@ -382,7 +401,9 @@ function renderSettingsForm(s: ExtensionSettings, skipCatalogRender = false): vo
 
   elOptTranslationEnabled.checked = s.translationEnabled;
   elOptTargetLang.value = s.targetLanguage;
+  elOptTargetLang.disabled = !s.translationEnabled;
   elOptTranslationEngine.value = s.translationEngine;
+  elOptTranslationEngine.disabled = !s.translationEnabled;
 
   elOptAutoStartNoNative.checked = s.autoStartWhenNoNativeSubtitle;
   elOptDisplayMode.value = s.displayMode;
@@ -510,10 +531,12 @@ function bindEvents(): void {
 
     elBtnPrepareChromePack.disabled = true;
     try {
-      const avail = await translatorApi.availability({
-        sourceLanguage: src,
-        targetLanguage: tgt,
-      });
+      const avail = normalizeChromeAvailability(
+        await translatorApi.availability({
+          sourceLanguage: src,
+          targetLanguage: tgt,
+        })
+      );
       if (avail === 'unavailable') {
         elChromePackStatus.textContent = `Chrome 内置翻译暂不支持 ${src} -> ${tgt}，将自动回退本地 NLLB-200`;
         return;
@@ -635,7 +658,11 @@ function bindEvents(): void {
   });
 
   chrome.runtime.onMessage.addListener((msg: RuntimeMessage) => {
-    if (msg?.type === 'ENGINE_STATUS_PUSH' && msg.status.phase === 'downloading') {
+    if (
+      msg?.type === 'ENGINE_STATUS_PUSH' &&
+      msg.status.phase === 'downloading' &&
+      !msg.videoKey
+    ) {
       elDownloadCard.classList.remove('hidden');
       const pct = Math.max(0, Math.min(100, Math.round(msg.status.downloadProgress ?? 0)));
       elDownloadFile.textContent = msg.status.downloadFile
@@ -647,8 +674,9 @@ function bindEvents(): void {
   });
 
   onSettingsChanged((next) => {
+    const modelChanged = currentSettings?.asrModelId !== next.asrModelId;
     currentSettings = next;
-    renderSettingsForm(next);
+    renderSettingsForm(next, !modelChanged);
   });
 }
 

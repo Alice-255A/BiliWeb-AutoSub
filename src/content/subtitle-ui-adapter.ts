@@ -199,10 +199,24 @@ export class SubtitleUIAdapter {
     if (this.downloadPackBannerEl && this.downloadPackBtn) {
       if (needed) {
         this.downloadPackBannerEl.hidden = false;
-        this.downloadPackBtn.textContent = `点击下载离线翻译包 (${getLanguageLabel(
-          needed.sourceLang
-        )} -> ${getLanguageLabel(needed.targetLang)})`;
+        if (status.translationPackDownloading) {
+          this.downloadPackBtn.disabled = true;
+          const pct =
+            typeof status.translationPackProgress === 'number' &&
+            status.translationPackProgress > 0
+              ? ` ${Math.round(status.translationPackProgress)}%`
+              : '...';
+          this.downloadPackBtn.textContent = `正在下载离线翻译包 (${getLanguageLabel(
+            needed.sourceLang
+          )} -> ${getLanguageLabel(needed.targetLang)})${pct}`;
+        } else {
+          this.downloadPackBtn.disabled = false;
+          this.downloadPackBtn.textContent = `点击下载离线翻译包 (${getLanguageLabel(
+            needed.sourceLang
+          )} -> ${getLanguageLabel(needed.targetLang)})`;
+        }
       } else {
+        this.downloadPackBtn.disabled = false;
         this.downloadPackBannerEl.hidden = true;
       }
     }
@@ -630,6 +644,7 @@ export class SubtitleUIAdapter {
     const badge = this.statusBadgeEl;
     const meta = this.statusMetaEl;
     badge.className = 'bili-autosub-status-badge';
+    meta.className = 'bili-autosub-status-meta';
     meta.hidden = true;
     meta.textContent = '';
 
@@ -703,6 +718,12 @@ export class SubtitleUIAdapter {
             }`
           : '';
 
+        const bgTrMeta =
+          typeof status.translationDownloadProgress === 'number' &&
+          status.translationDownloadProgress < 100
+            ? `翻译模型下载 ${Math.round(status.translationDownloadProgress)}%`
+            : '';
+
         if (detected !== 'unknown' && detected !== 'auto') {
           if (settings.translationEnabled && detected !== effectiveTarget) {
             badge.textContent = `${getLanguageLabel(detected)} -> ${getLanguageLabel(
@@ -722,6 +743,9 @@ export class SubtitleUIAdapter {
           if (hwMeta) {
             metaParts.push(hwMeta);
           }
+          if (bgTrMeta) {
+            metaParts.push(bgTrMeta);
+          }
           if (metaParts.length > 0) {
             meta.className = 'bili-autosub-status-meta';
             meta.textContent = metaParts.join(' · ');
@@ -732,16 +756,18 @@ export class SubtitleUIAdapter {
           status.bufferedUntilSec > 0
         ) {
           badge.textContent = `已缓冲 ${formatDurationMmSs(status.bufferedUntilSec)}`;
-          if (hwMeta) {
+          const metaParts = [hwMeta, bgTrMeta].filter(Boolean);
+          if (metaParts.length > 0) {
             meta.className = 'bili-autosub-status-meta';
-            meta.textContent = hwMeta;
+            meta.textContent = metaParts.join(' · ');
             meta.hidden = false;
           }
         } else {
           badge.textContent = '识别中...';
-          if (hwMeta) {
+          const metaParts = [hwMeta, bgTrMeta].filter(Boolean);
+          if (metaParts.length > 0) {
             meta.className = 'bili-autosub-status-meta';
-            meta.textContent = hwMeta;
+            meta.textContent = metaParts.join(' · ');
             meta.hidden = false;
           }
         }

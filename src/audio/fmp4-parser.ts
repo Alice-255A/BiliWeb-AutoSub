@@ -6,6 +6,7 @@ export interface InitSegmentInfo {
 
 export interface MediaSegmentInfo {
   baseMediaDecodeTime: number;
+  hasTfdt: boolean;
   startTimeSec: number;
   durationSec: number;
 }
@@ -531,9 +532,10 @@ export function parseMediaSegment(
     if (parsedTrafs.length === 0) continue;
 
     const chosen =
-      (targetTrackId > 0
+      targetTrackId > 0
         ? parsedTrafs.find((t) => t.trackId === targetTrackId)
-        : undefined) ?? parsedTrafs[0];
+        : parsedTrafs[0];
+    if (!chosen) continue;
 
     foundValidTraf = true;
     if (firstBaseDecodeTime === null && chosen.tfdt !== null) {
@@ -544,12 +546,14 @@ export function parseMediaSegment(
 
   if (!foundValidTraf) return null;
 
+  const hasTfdt = firstBaseDecodeTime !== null;
   const baseMediaDecodeTime = firstBaseDecodeTime ?? 0;
   const timescale =
     effectiveInit && effectiveInit.timescale > 0 ? effectiveInit.timescale : 0;
 
   return {
     baseMediaDecodeTime,
+    hasTfdt,
     startTimeSec: timescale > 0 ? baseMediaDecodeTime / timescale : 0,
     durationSec: timescale > 0 ? totalDurationTicks / timescale : 0,
   };

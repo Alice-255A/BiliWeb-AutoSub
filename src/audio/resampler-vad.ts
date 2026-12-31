@@ -381,7 +381,21 @@ const EXACT_GHOST_PHRASES = new Set<string>([
   'laughter',
   'silence',
   'bye',
-  'bye-bye',
+  'byebye',
+  'you',
+  'i',
+  'thankyou',
+  'thanks',
+  'thankyousomuch',
+  'thankyouverymuch',
+  'yourewelcome',
+  'imsorry',
+  'uh',
+  'um',
+  'hmm',
+  'hm',
+  '응',
+  '아아아',
 ]);
 
 function hasAbnormalRepetition(cleaned: string): boolean {

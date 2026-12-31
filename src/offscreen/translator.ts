@@ -111,6 +111,22 @@ export interface LocalTranslationCoordinatorOptions {
 interface CachedTranslationEntry {
   translatedText: string;
   engine: TranslationEngineUsed;
+  isOpenCc?: boolean;
+}
+
+function normalizeChromeAvailability(raw?: string): ChromeTranslatorAvailability {
+  switch (raw) {
+    case 'available':
+    case 'readily':
+      return 'available';
+    case 'downloadable':
+    case 'after-download':
+      return 'downloadable';
+    case 'downloading':
+      return 'downloading';
+    default:
+      return 'unavailable';
+  }
 }
 
 /**
@@ -409,11 +425,12 @@ export class LocalTranslationCoordinator {
   }
 
   private isCacheEntryCompatible(
-    engine: TranslationEngineUsed,
+    entry: CachedTranslationEntry,
     pref?: TranslationEnginePref
   ): boolean {
+    if (entry.isOpenCc) return true;
     if (!pref || pref === 'auto') return true;
-    return engine === pref;
+    return entry.engine === pref;
   }
 
   getCachedTranslation(
@@ -428,7 +445,7 @@ export class LocalTranslationCoordinator {
     const tgt = normalizeLanguageCode(targetLang);
     const entry = this.cache.get(this.makeCacheKey(src, tgt, trimmed));
     if (!entry) return undefined;
-    if (!this.isCacheEntryCompatible(entry.engine, enginePref)) {
+    if (!this.isCacheEntryCompatible(entry, enginePref)) {
       return undefined;
     }
     return entry;
@@ -448,10 +465,11 @@ export class LocalTranslationCoordinator {
     try {
       const chromeSrc = toChromeTranslatorCode(src);
       const chromeTgt = toChromeTranslatorCode(tgt);
-      return await chromeApi.availability({
+      const raw = await chromeApi.availability({
         sourceLanguage: chromeSrc,
         targetLanguage: chromeTgt,
       });
+      return normalizeChromeAvailability(raw);
     } catch {
       return 'unavailable';
     }
@@ -480,7 +498,7 @@ export class LocalTranslationCoordinator {
 
     const cacheKey = this.makeCacheKey(src, tgt, trimmed);
     const cached = this.cache.get(cacheKey);
-    if (cached && this.isCacheEntryCompatible(cached.engine, req.settings.translationEngine)) {
+    if (cached && this.isCacheEntryCompatible(cached, req.settings.translationEngine)) {
       return {
         translatedText: cached.translatedText,
         engine: cached.engine,
@@ -491,16 +509,19 @@ export class LocalTranslationCoordinator {
     }
 
     // Fast path: Traditional <-> Simplified Chinese via local OpenCC (0ms, zero model cost)
+    const openCcEngine: TranslationEngineUsed =
+      req.settings.translationEngine === 'local-nllb' ? 'local-nllb' : 'chrome-builtin';
     if (src === 'zh-Hant' && tgt === 'zh-Hans') {
       const simplified = normalizeSubtitleTextForLanguage(trimmed, 'zh-Hans').trim();
       if (simplified) {
         this.cache.set(cacheKey, {
           translatedText: simplified,
-          engine: 'chrome-builtin',
+          engine: openCcEngine,
+          isOpenCc: true,
         });
         return {
           translatedText: simplified,
-          engine: 'chrome-builtin',
+          engine: openCcEngine,
           skipped: false,
           fromCache: false,
           downloadNeeded: null,
@@ -512,11 +533,12 @@ export class LocalTranslationCoordinator {
       if (traditional) {
         this.cache.set(cacheKey, {
           translatedText: traditional,
-          engine: 'chrome-builtin',
+          engine: openCcEngine,
+          isOpenCc: true,
         });
         return {
           translatedText: traditional,
-          engine: 'chrome-builtin',
+          engine: openCcEngine,
           skipped: false,
           fromCache: false,
           downloadNeeded: null,
@@ -536,18 +558,33 @@ export class LocalTranslationCoordinator {
 
       if (chromeApi) {
         try {
-          const availability = await chromeApi.availability({
-            sourceLanguage: chromeSrc,
-            targetLanguage: chromeTgt,
-          });
+          const availability = normalizeChromeAvailability(
+            await chromeApi.availability({
+              sourceLanguage: chromeSrc,
+              targetLanguage: chromeTgt,
+            })
+          );
 
           if (availability === 'available') {
+            const pairKey = `${chromeSrc}->${chromeTgt}`;
             const instance = await this.getOrCreateChromeInstance(
               chromeApi,
               chromeSrc,
               chromeTgt
             );
-            const rawTranslated = (await instance.translate(trimmed)).trim();
+            let rawTranslated: string;
+            try {
+              rawTranslated = (await instance.translate(trimmed)).trim();
+            } catch (translateErr) {
+              // Evict dead/invalidated Chrome Translator session so next call recreates it cleanly
+              this.chromeInstances.delete(pairKey);
+              try {
+                instance.destroy?.();
+              } catch {
+                // Ignore destroy failure
+              }
+              throw translateErr;
+            }
             const translatedText = normalizeSubtitleTextForLanguage(rawTranslated, tgt);
             if (translatedText) {
               this.cache.set(cacheKey, {

@@ -236,6 +236,12 @@ describe('cleanRecognizedText & isLikelyHallucination', () => {
       '谢谢谢谢谢谢谢谢',
       'hello hello hello hello hello',
       'abababababab',
+      'you',
+      'I',
+      'Thank you.',
+      "I'm sorry.",
+      '응?',
+      '아, 아, 아.',
     ];
 
     for (const sample of hallucinations) {

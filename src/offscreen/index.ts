@@ -42,6 +42,7 @@ interface QueuedJob {
 }
 
 const MAX_QUEUED_JOBS_PER_VIDEO = 10;
+const MAX_QUEUED_TRANSLATION_JOBS_PER_VIDEO = 6;
 
 const audioDecoder = new OffscreenAudioDecoder();
 
@@ -52,10 +53,15 @@ let bridgeSeq = 0;
 let currentBackend: 'webgpu' | 'wasm' | undefined;
 let currentDtypeLabel: string | undefined;
 let currentAsrModelId: AsrModelId | undefined;
-let activeStatusTabId: number | undefined;
-let activeStatusVideoKey: string | undefined;
-let activeTranslationTabId: number | undefined;
-let activeTranslationVideoKey: string | undefined;
+let preloadNllbActive = false;
+let preloadNllbTabId: number | undefined;
+
+interface AsrRequestRoute {
+  tabId?: number;
+  videoKey?: string;
+  isPreload?: boolean;
+}
+const asrRequestRoutes = new Map<string, AsrRequestRoute>();
 
 const tabPlayheads = new Map<string, number>();
 
@@ -135,6 +141,16 @@ function ensureAsrWorker(): Worker {
     if (!msg || typeof msg !== 'object') return;
 
     if (msg.type === 'PROGRESS') {
+      const route = msg.requestId ? asrRequestRoutes.get(msg.requestId) : undefined;
+      const targetTabId = route ? route.tabId : activeJob?.tabId;
+      const targetVideoKey = route
+        ? route.videoKey
+        : activeJob?.videoKey;
+      // Suppress stale progress from a cancelled video job unless it's an explicit preload
+      if (!route?.isPreload && activeJob && activeJob.cancelled && targetVideoKey === activeJob.videoKey) {
+        return;
+      }
+
       const phase: EngineStatus['phase'] =
         msg.status === 'ready'
           ? 'loading'
@@ -146,7 +162,7 @@ function ensureAsrWorker(): Worker {
             : 'loading';
 
       pushEngineStatus(
-        activeStatusTabId,
+        targetTabId,
         {
           phase,
           asrModelId: (msg.modelId as AsrModelId) ?? currentAsrModelId,
@@ -154,12 +170,13 @@ function ensureAsrWorker(): Worker {
           downloadProgress: msg.progress,
           downloadFile: msg.file ?? msg.modelId,
         },
-        activeStatusVideoKey
+        targetVideoKey
       );
       return;
     }
 
     if (msg.type === 'RESULT') {
+      asrRequestRoutes.delete(msg.requestId);
       const pending = asrPending.get(msg.requestId);
       if (!pending) return;
       asrPending.delete(msg.requestId);
@@ -173,6 +190,7 @@ function ensureAsrWorker(): Worker {
       pending.reject(error);
     }
     asrPending.clear();
+    asrRequestRoutes.clear();
     asrWorker?.terminate();
     asrWorker = null;
     asrWorkerInitialized = false;
@@ -184,7 +202,8 @@ function ensureAsrWorker(): Worker {
 
 async function callAsrWorker(
   request: AsrWorkerRequest,
-  transfer?: Transferable[]
+  transfer?: Transferable[],
+  route?: AsrRequestRoute
 ): Promise<Extract<AsrWorkerResponse, { type: 'RESULT' }>> {
   const worker = ensureAsrWorker();
 
@@ -208,6 +227,10 @@ async function callAsrWorker(
     'requestId' in request && request.requestId
       ? request.requestId
       : `asr-${++asrSeq}`;
+
+  if (route) {
+    asrRequestRoutes.set(requestId, route);
+  }
 
   return new Promise((resolve, reject) => {
     asrPending.set(requestId, { resolve, reject });
@@ -247,19 +270,40 @@ const translator = new LocalTranslationCoordinator({
       workerUrl: chrome.runtime.getURL('translate.worker.js'),
       ortBaseUrl: getOrtBaseUrl(),
       onProgress: (ev) => {
-        pushEngineStatus(
-          activeTranslationTabId ?? activeStatusTabId,
-          {
-            phase: ev.status === 'ready' ? 'running' : 'downloading',
-            asrModelId: currentAsrModelId,
-            backend: currentBackend,
-            asrDtypeLabel: currentDtypeLabel,
-            downloadKind: 'translation',
-            downloadProgress: ev.progress,
-            downloadFile: ev.file ?? ev.modelId,
-          },
-          activeTranslationVideoKey ?? activeStatusVideoKey
-        );
+        const isReady = ev.status === 'ready';
+        if (preloadNllbActive) {
+          // Explicit Options preload: report full downloading phase for the Options progress bar
+          pushEngineStatus(
+            preloadNllbTabId,
+            {
+              phase: isReady ? 'running' : 'downloading',
+              asrModelId: currentAsrModelId,
+              backend: currentBackend,
+              asrDtypeLabel: currentDtypeLabel,
+              downloadKind: 'translation',
+              downloadProgress: ev.progress,
+              downloadFile: ev.file ?? ev.modelId,
+            },
+            undefined
+          );
+        }
+        // During active video playback, report NLLB download progress in dedicated fields
+        // WITHOUT clobbering the running ASR phase or flashing overlay toasts over live subtitles!
+        const trJob = activeTranslationJob;
+        if (trJob && !trJob.cancelled && typeof trJob.tabId === 'number') {
+          pushEngineStatus(
+            trJob.tabId,
+            {
+              phase: 'running',
+              asrModelId: currentAsrModelId,
+              backend: currentBackend,
+              asrDtypeLabel: currentDtypeLabel,
+              translationDownloadProgress: isReady ? undefined : ev.progress,
+              translationDownloadFile: isReady ? undefined : (ev.file ?? ev.modelId),
+            },
+            trJob.videoKey
+          );
+        }
       },
     }),
 });
@@ -322,8 +366,6 @@ async function drainQueue(): Promise<void> {
       if (!next || next.cancelled) continue;
 
       activeJob = next;
-      activeStatusTabId = next.tabId;
-      activeStatusVideoKey = next.videoKey;
 
       try {
         const cancelPromise = new Promise<void>((resolve) => {
@@ -361,7 +403,50 @@ async function drainQueue(): Promise<void> {
 
 function enqueueTranslationJob(job: QueuedJob): void {
   translationQueue.push(job);
+
+  // Bound per-video queued translation backlog so rapid MSE prebuffer never builds a huge
+  // FIFO wall of future segments ahead of the live playhead (especially on CPU NLLB).
+  const sameVideoIndices: number[] = [];
+  for (let i = 0; i < translationQueue.length; i++) {
+    const q = translationQueue[i];
+    if (q.tabId === job.tabId && q.videoKey === job.videoKey) {
+      sameVideoIndices.push(i);
+    }
+  }
+  while (sameVideoIndices.length > MAX_QUEUED_TRANSLATION_JOBS_PER_VIDEO) {
+    let worstIdxPos = 0;
+    let worstScore = Number.NEGATIVE_INFINITY;
+    for (let k = 0; k < sameVideoIndices.length; k++) {
+      const score = scoreJobPriority(translationQueue[sameVideoIndices[k]]);
+      if (score > worstScore) {
+        worstScore = score;
+        worstIdxPos = k;
+      }
+    }
+    const dropIdx = sameVideoIndices[worstIdxPos];
+    translationQueue[dropIdx].cancelled = true;
+    translationQueue.splice(dropIdx, 1);
+    sameVideoIndices.splice(worstIdxPos, 1);
+    for (let k = worstIdxPos; k < sameVideoIndices.length; k++) {
+      sameVideoIndices[k]--;
+    }
+  }
+
   void drainTranslationQueue();
+}
+
+function dequeueNextPrioritizedTranslationJob(): QueuedJob | undefined {
+  if (translationQueue.length === 0) return undefined;
+  let bestIdx = 0;
+  let bestScore = scoreJobPriority(translationQueue[0]);
+  for (let i = 1; i < translationQueue.length; i++) {
+    const s = scoreJobPriority(translationQueue[i]);
+    if (s < bestScore) {
+      bestScore = s;
+      bestIdx = i;
+    }
+  }
+  return translationQueue.splice(bestIdx, 1)[0];
 }
 
 async function drainTranslationQueue(): Promise<void> {
@@ -370,12 +455,10 @@ async function drainTranslationQueue(): Promise<void> {
 
   try {
     while (translationQueue.length > 0) {
-      const next = translationQueue.shift()!;
-      if (next.cancelled) continue;
+      const next = dequeueNextPrioritizedTranslationJob();
+      if (!next || next.cancelled) continue;
 
       activeTranslationJob = next;
-      activeTranslationTabId = next.tabId;
-      activeTranslationVideoKey = next.videoKey;
 
       try {
         const cancelPromise = new Promise<void>((resolve) => {
@@ -418,7 +501,11 @@ function matchesJobFilter(
   return true;
 }
 
-function cancelTranslationJobs(tabId?: number, videoKey?: string): void {
+function cancelTranslationJobs(
+  tabId?: number,
+  videoKey?: string,
+  abortNllbDownload = false
+): void {
   for (let i = translationQueue.length - 1; i >= 0; i--) {
     if (matchesJobFilter(translationQueue[i], tabId, videoKey)) {
       translationQueue[i].cancelled = true;
@@ -429,8 +516,13 @@ function cancelTranslationJobs(tabId?: number, videoKey?: string): void {
   if (activeTranslationJob && matchesJobFilter(activeTranslationJob, tabId, videoKey)) {
     activeTranslationJob.cancelled = true;
     activeTranslationJob.cancel?.();
-    // Only dispose NLLB if it is currently mid-download/load; keep an already-loaded model warm!
-    translator.disposeNllbIfLoading();
+    // Only abort an in-flight NLLB download when explicitly requested (e.g. user turned
+    // translation OFF or switched to chrome-builtin), NEVER on routine video switching
+    // (otherwise browsing between videos repeatedly restarts the 853MB NLLB download from 0%)
+    // and NEVER while an explicit Options preload is running.
+    if (abortNllbDownload && !preloadNllbActive) {
+      translator.disposeNllbIfLoading();
+    }
   }
 }
 
@@ -495,6 +587,29 @@ function handleSeekVideoJobs(
     if (end < currentTimeSec - 8.0 || activeJob.startTimeSec > currentTimeSec + 20.0) {
       activeJob.cancelled = true;
       activeJob.cancel?.();
+    }
+  }
+
+  // Also prune far-away pending translation jobs on seek so newly seeked cues translate immediately
+  for (let i = translationQueue.length - 1; i >= 0; i--) {
+    const job = translationQueue[i];
+    if (!matchesJobFilter(job, tabId, videoKey)) continue;
+    if (typeof job.startTimeSec !== 'number') continue;
+    const end = job.endTimeSec ?? job.startTimeSec;
+    if (end < currentTimeSec - 2.0 || job.startTimeSec > currentTimeSec + 45.0) {
+      job.cancelled = true;
+      translationQueue.splice(i, 1);
+    }
+  }
+  if (
+    activeTranslationJob &&
+    matchesJobFilter(activeTranslationJob, tabId, videoKey) &&
+    typeof activeTranslationJob.startTimeSec === 'number'
+  ) {
+    const end = activeTranslationJob.endTimeSec ?? activeTranslationJob.startTimeSec;
+    if (end < currentTimeSec - 8.0 || activeTranslationJob.startTimeSec > currentTimeSec + 20.0) {
+      activeTranslationJob.cancelled = true;
+      activeTranslationJob.cancel?.();
     }
   }
 }
@@ -634,6 +749,18 @@ async function runTranscriptionPipeline(params: {
 
   if (isCancelled()) return;
 
+  // Skip already-passed segments that finished well behind the current playhead when
+  // WASM or a busy worker was catching up (prevents wasting CPU transcribing old scenes
+  // whose subtitles would never be seen on screen!).
+  const currentPlayhead = getPlayheadFor(tabId, videoKey);
+  if (
+    audioMode === 'mse' &&
+    currentPlayhead > 5 &&
+    startTimeSec + Math.max(0, durationSec) < currentPlayhead - 2.0
+  ) {
+    return;
+  }
+
   const speechChunks: AsrSpeechChunkInput[] = audioDecoder.segmentSpeech(
     pcm16k,
     startTimeSec
@@ -671,7 +798,8 @@ async function runTranscriptionPipeline(params: {
       settings,
       ortBaseUrl: getOrtBaseUrl(),
     },
-    transferables
+    transferables,
+    { tabId, videoKey, isPreload: false }
   );
 
   if (isCancelled()) return;
@@ -686,6 +814,19 @@ async function runTranscriptionPipeline(params: {
 
   const rawCues = asrRes.cues ?? [];
   const detectedLanguage = asrRes.detectedLanguage ?? 'unknown';
+
+  // For real-time AudioWorklet stream mode at non-1x playbackRate (e.g. 1.5x / 2x),
+  // durationSec reflects video timeline span while pcm16k length reflects wall-clock audio.
+  // Proportionally remap recognized cue offsets across the true video timeline window.
+  const pcmWallDurSec = pcm16k.length / 16000;
+  const rawTimeScale =
+    audioMode === 'stream' && pcmWallDurSec > 0.1 && durationSec > 0.1
+      ? durationSec / pcmWallDurSec
+      : 1;
+  const streamTimeScale =
+    Math.abs(rawTimeScale - 1) > 0.03
+      ? Math.max(0.25, Math.min(4.0, rawTimeScale))
+      : 1;
 
   let lastTranslationEngine: TranslationEngineUsed = 'none';
   const cues: SubtitleCue[] = [];
@@ -706,11 +847,23 @@ async function runTranscriptionPipeline(params: {
       ? toSimplifiedChinese(raw.text)
       : raw.text;
 
+    const mappedStart =
+      streamTimeScale !== 1
+        ? startTimeSec + Math.max(0, raw.startTime - startTimeSec) * streamTimeScale
+        : raw.startTime;
+    const mappedEnd =
+      streamTimeScale !== 1
+        ? Math.max(
+            mappedStart + 0.3,
+            startTimeSec + Math.max(0, raw.endTime - startTimeSec) * streamTimeScale
+          )
+        : raw.endTime;
+
     const cue: SubtitleCue = {
-      id: `${videoKey}:${Math.round(raw.startTime * 1000)}:${i}`,
+      id: `${videoKey}:${Math.round(mappedStart * 1000)}:${i}`,
       videoKey,
-      startTime: raw.startTime,
-      endTime: raw.endTime,
+      startTime: Number(mappedStart.toFixed(2)),
+      endTime: Number(mappedEnd.toFixed(2)),
       originalText,
       detectedLang: cueLang,
       createdAt: now,
@@ -758,8 +911,13 @@ async function runTranscriptionPipeline(params: {
       cues,
       detectedLanguage,
       bufferedUntilSec,
+      audioMode,
     });
   }
+
+  const sameLanguageAsTarget =
+    detectedLanguage !== 'unknown' &&
+    !shouldTranslateLanguage(detectedLanguage, effectiveTarget, settings.translationEnabled);
 
   pushEngineStatus(
     tabId,
@@ -770,7 +928,12 @@ async function runTranscriptionPipeline(params: {
       asrModelId: currentAsrModelId,
       ...(detectedLanguage !== 'unknown' ? { detectedLanguage } : {}),
       effectiveTargetLanguage: effectiveTarget,
-      translationEngine: lastTranslationEngine,
+      ...(lastTranslationEngine !== 'none'
+        ? { translationEngine: lastTranslationEngine }
+        : sameLanguageAsTarget
+          ? { translationEngine: 'none' }
+          : {}),
+      ...(sameLanguageAsTarget ? { translationDownloadNeeded: null } : {}),
       audioMode,
       bufferedUntilSec,
       errorMessage: undefined,
@@ -778,12 +941,14 @@ async function runTranscriptionPipeline(params: {
     videoKey
   );
 
-  // Translate asynchronously on the separate translation queue so ASR never stalls
+  // Translate asynchronously on the separate translation queue prioritized by current playhead
   if (cuesNeedingTranslation.length > 0) {
     enqueueTranslationJob({
       id: `auto-tr-${jobId}`,
       tabId,
       videoKey,
+      startTimeSec,
+      endTimeSec: startTimeSec + Math.max(0, durationSec),
       cancelled: false,
       run: async (isTransCancelled) => {
         await runCueTranslationBatch({
@@ -800,9 +965,17 @@ async function runTranscriptionPipeline(params: {
 }
 
 async function getModelCacheStatus(): Promise<ModelCacheEntry[]> {
+  // Note: Whisper & NLLB encoder-decoder models require BOTH encoder and decoder .onnx weights;
+  // counting a single .onnx file as "cached" misreports half-downloaded models as complete.
   const browserStats = new Map<
     string,
-    { fileCount: number; totalBytes: number; hasWeights: boolean }
+    {
+      fileCount: number;
+      totalBytes: number;
+      hasEncoder: boolean;
+      hasDecoder: boolean;
+      hasWeights: boolean;
+    }
   >();
 
   if (typeof caches !== 'undefined') {
@@ -841,12 +1014,16 @@ async function getModelCacheStatus(): Promise<ModelCacheEntry[]> {
         const prev = browserStats.get(matchedModel) ?? {
           fileCount: 0,
           totalBytes: 0,
+          hasEncoder: false,
+          hasDecoder: false,
           hasWeights: false,
         };
         prev.fileCount += 1;
         prev.totalBytes += size;
         if (/\.(onnx|onnx_data)(\?|$)/i.test(url)) {
-          prev.hasWeights = true;
+          if (/encoder/i.test(url)) prev.hasEncoder = true;
+          if (/decoder/i.test(url)) prev.hasDecoder = true;
+          prev.hasWeights = prev.hasEncoder && prev.hasDecoder;
         }
         browserStats.set(matchedModel, prev);
       }
@@ -924,12 +1101,21 @@ async function clearModelCache(modelId?: string): Promise<void> {
 
   await deleteLocalOpfsModel(modelId);
 
-  if (!modelId || modelId === currentAsrModelId) {
+  if (!modelId || modelId === currentAsrModelId || asrWorkerInitialized) {
     if (asrWorker) {
-      asrWorker.postMessage({ type: 'UNLOAD' } satisfies AsrWorkerRequest);
+      try {
+        await callAsrWorker({
+          type: 'UNLOAD',
+          requestId: `asr-unload-${++asrSeq}`,
+        });
+      } catch {
+        // Ignore unload failures
+      }
     }
-    currentAsrModelId = undefined;
-    currentDtypeLabel = undefined;
+    if (!modelId || modelId === currentAsrModelId) {
+      currentAsrModelId = undefined;
+      currentDtypeLabel = undefined;
+    }
   }
 
   if (!modelId || modelId === NLLB_TRANSLATION_MODEL_ID) {
@@ -1058,8 +1244,10 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
     case 'CHROME_TRANSLATION_PACK_READY': {
       const tabId = sender.tab?.id;
       // Abort any slow in-flight NLLB download/queue so re-translation uses Chrome Built-in immediately
-      cancelTranslationJobs(tabId);
-      translator.disposeNllb();
+      cancelTranslationJobs(tabId, undefined, true);
+      if (!preloadNllbActive) {
+        translator.disposeNllb();
+      }
       sendResponse({ ok: true });
       return false;
     }
@@ -1073,7 +1261,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
 
     case 'CANCEL_TRANSLATION_JOBS': {
       const tabId = message.tabId ?? sender.tab?.id;
-      cancelTranslationJobs(tabId, message.videoKey);
+      cancelTranslationJobs(tabId, message.videoKey, Boolean(message.abortNllbDownload));
       sendResponse({ ok: true });
       return false;
     }
@@ -1098,15 +1286,17 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
     }
 
     case 'PRELOAD_MODEL': {
-      activeStatusTabId = sender.tab?.id;
-      activeStatusVideoKey = undefined;
-      callAsrWorker({
-        type: 'LOAD_MODEL',
-        requestId: `asr-preload-${++asrSeq}`,
-        modelId: message.modelId,
-        settings: message.settings,
-        ortBaseUrl: getOrtBaseUrl(),
-      })
+      callAsrWorker(
+        {
+          type: 'LOAD_MODEL',
+          requestId: `asr-preload-${++asrSeq}`,
+          modelId: message.modelId,
+          settings: message.settings,
+          ortBaseUrl: getOrtBaseUrl(),
+        },
+        undefined,
+        { tabId: sender.tab?.id, videoKey: undefined, isPreload: true }
+      )
         .then((res) => {
           if (res.ok) {
             currentBackend = res.backend ?? currentBackend;
@@ -1131,8 +1321,8 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
     }
 
     case 'PRELOAD_TRANSLATOR_MODEL': {
-      activeTranslationTabId = sender.tab?.id;
-      activeTranslationVideoKey = undefined;
+      preloadNllbActive = true;
+      preloadNllbTabId = sender.tab?.id;
       translator
         .preloadNllb(message.settings)
         .then(() => sendResponse({ ok: true }))
@@ -1141,7 +1331,11 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
             ok: false,
             error: err instanceof Error ? err.message : String(err),
           })
-        );
+        )
+        .finally(() => {
+          preloadNllbActive = false;
+          preloadNllbTabId = undefined;
+        });
       return true;
     }
 

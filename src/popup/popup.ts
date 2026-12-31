@@ -156,6 +156,12 @@ function renderStatus(status: EngineStatus, state: ActiveTabState): void {
   if (typeof status.bufferedUntilSec === 'number' && status.bufferedUntilSec > 0) {
     metaParts.push(`已缓冲至 ${formatTime(status.bufferedUntilSec)}`);
   }
+  if (
+    typeof status.translationDownloadProgress === 'number' &&
+    status.translationDownloadProgress < 100
+  ) {
+    metaParts.push(`后台翻译模型 ${Math.round(status.translationDownloadProgress)}%`);
+  }
   if (status.audioMode && status.audioMode !== 'none') {
     metaParts.push(status.audioMode === 'mse' ? '音频：MSE 预缓冲' : '音频：实时捕获');
   }
@@ -174,8 +180,14 @@ function renderStatus(status: EngineStatus, state: ActiveTabState): void {
   }
 }
 
-function renderSettings(settings: ExtensionSettings): void {
-  elToggleEnabled.checked = settings.enabled;
+function renderSettings(settings: ExtensionSettings, status?: EngineStatus): void {
+  const effectiveEnabled =
+    status?.phase === 'paused'
+      ? false
+      : status?.phase === 'running' || status?.phase === 'loading' || status?.phase === 'downloading'
+        ? true
+        : settings.enabled;
+  elToggleEnabled.checked = effectiveEnabled;
   elToggleTranslation.checked = settings.translationEnabled;
   elSelectTargetLang.value = settings.targetLanguage;
   elSelectTargetLang.disabled = !settings.translationEnabled;
@@ -201,7 +213,7 @@ function updateSettings(patch: Partial<ExtensionSettings>): Promise<void> {
     } satisfies RuntimeMessage)) as { ok: boolean; settings?: ExtensionSettings };
     if (res?.settings && currentState) {
       currentState.settings = res.settings;
-      renderSettings(res.settings);
+      renderSettings(res.settings, currentState.status);
       renderStatus(currentState.status, currentState);
     }
   };
@@ -217,7 +229,7 @@ async function init(): Promise<void> {
 
   currentState = state;
   populateSelects(state.browserLanguage);
-  renderSettings(state.settings);
+  renderSettings(state.settings, state.status);
   renderStatus(state.status, state);
 
   elToggleEnabled.addEventListener('change', () => {
@@ -274,13 +286,33 @@ async function init(): Promise<void> {
   onSettingsChanged((next) => {
     if (!currentState) return;
     currentState.settings = next;
-    renderSettings(next);
+    renderSettings(next, currentState.status);
     renderStatus(currentState.status, currentState);
   });
 
-  chrome.runtime.onMessage.addListener((msg: RuntimeMessage) => {
-    if (msg?.type === 'ENGINE_STATUS_PUSH' && currentState) {
-      if (!msg.tabId || msg.tabId === currentState.tabId) {
+  chrome.runtime.onMessage.addListener((msg: RuntimeMessage, sender) => {
+    if (!currentState) return;
+
+    // Follow SPA video transitions reported by the active tab's content script
+    if (
+      msg?.type === 'CONTENT_HEARTBEAT' &&
+      typeof currentState.tabId === 'number' &&
+      sender.tab?.id === currentState.tabId
+    ) {
+      currentState.videoKey = msg.videoKey;
+      currentState.title = msg.title;
+      currentState.hasNativeSubtitle = msg.hasNativeSubtitle;
+      currentState.status = msg.status;
+      renderSettings(currentState.settings, currentState.status);
+      renderStatus(currentState.status, currentState);
+      return;
+    }
+
+    if (msg?.type === 'ENGINE_STATUS_PUSH') {
+      if (
+        typeof currentState.tabId === 'number' &&
+        msg.tabId === currentState.tabId
+      ) {
         if (
           msg.videoKey &&
           currentState.videoKey &&
@@ -292,6 +324,7 @@ async function init(): Promise<void> {
           ...currentState.status,
           ...msg.status,
         };
+        renderSettings(currentState.settings, currentState.status);
         renderStatus(currentState.status, currentState);
       }
     }

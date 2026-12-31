@@ -103,10 +103,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   // Full page reload or cross-page navigation on an existing tab must immediately
-  // cancel stale offscreen ASR/translation jobs so they never choke or pollute the next page.
-  if (changeInfo.status === 'loading' && tabRecords.has(tabId)) {
-    tabRecords.delete(tabId);
-    cancelTabOffscreenJobs(tabId);
+  // cancel stale offscreen ASR/translation jobs even if the SW restarted and lost tabRecords.
+  if (changeInfo.status === 'loading') {
+    const hadRecord = tabRecords.delete(tabId);
+    if (hadRecord || changeInfo.url) {
+      cancelTabOffscreenJobs(tabId);
+    }
   }
 });
 
@@ -169,8 +171,10 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
             ...message.status,
           };
           prev.updatedAt = Date.now();
-          // Only forward to tracked Bilibili content tabs (extension pages like Options/Popup
-          // already receive chrome.runtime.sendMessage directly without duplicate delivery).
+          void forwardToTab(message.tabId, message);
+        } else if (message.videoKey) {
+          // MV3 Service Worker may have restarted and cleared in-memory tabRecords;
+          // still forward video-scoped status pushes to the content script (which verifies videoKey).
           void forwardToTab(message.tabId, message);
         }
       }
@@ -178,7 +182,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
     }
 
     case 'AUDIO_DECODE_FAILED_PUSH': {
-      if (typeof message.tabId === 'number' && tabRecords.has(message.tabId)) {
+      if (typeof message.tabId === 'number') {
         void forwardToTab(message.tabId, message);
       }
       return false;
@@ -187,14 +191,20 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
     case 'CUES_READY_PUSH': {
       if (typeof message.tabId === 'number') {
         const prev = tabRecords.get(message.tabId);
-        if (prev && typeof message.bufferedUntilSec === 'number') {
+        if (prev && (!prev.videoKey || prev.videoKey === message.videoKey)) {
           prev.status = {
             ...prev.status,
-            detectedLanguage: message.detectedLanguage,
-            bufferedUntilSec: Math.max(
-              prev.status.bufferedUntilSec ?? 0,
-              message.bufferedUntilSec
-            ),
+            ...(message.detectedLanguage && message.detectedLanguage !== 'unknown'
+              ? { detectedLanguage: message.detectedLanguage }
+              : {}),
+            ...(typeof message.bufferedUntilSec === 'number'
+              ? {
+                  bufferedUntilSec: Math.max(
+                    prev.status.bufferedUntilSec ?? 0,
+                    message.bufferedUntilSec
+                  ),
+                }
+              : {}),
           };
         }
         void forwardToTab(message.tabId, message);
@@ -208,6 +218,10 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
     }
 
     case 'OFFSCREEN_REQUEST_PAGE_TRANSLATE': {
+      if (typeof message.tabId !== 'number') {
+        sendResponse({ ok: false, error: 'Missing tabId for page translation bridge' });
+        return false;
+      }
       chrome.tabs
         .sendMessage(message.tabId, {
           type: 'CONTENT_TRANSLATE_ON_PAGE',

@@ -16,6 +16,7 @@ import type {
   EngineStatus,
   ExtensionSettings,
   RuntimeMessage,
+  SubtitleCue,
   SubtitleDisplayMode,
   TranslationEnginePref,
 } from '@/shared/types';
@@ -46,6 +47,7 @@ class BiliAutoSubController {
   private boundVideo: HTMLVideoElement | null = null;
   private videoKey = '';
   private sessionActive = false;
+  private sessionRunId = 0;
   private autoStartedSession = false;
   private pausedByNative = false;
   private userDisabledVideos = new Set<string>();
@@ -54,6 +56,12 @@ class BiliAutoSubController {
   private rafId: number | null = null;
   private offscreenReady = false;
   private lastPlayheadPushMs = 0;
+  // In real-time stream capture mode, PCM chunks only flush AFTER speech ends (3.5-6s + ASR latency),
+  // so their historical audio timestamps [startTime, endTime] have ALREADY elapsed by the time cues arrive!
+  // Hold the most recent live stream cue(s) briefly on screen so users actually see real-time captions
+  // even at 1x/1.5x/2x playback, while MSE pre-buffered cues always match exact video timestamps.
+  private streamLiveCues: SubtitleCue[] = [];
+  private streamLiveExpiresAtMs = 0;
 
   private readonly timeline = new TimelineStore();
   private readonly overlay = new SubtitleOverlay();
@@ -243,7 +251,7 @@ class BiliAutoSubController {
 
     // Cancel pending translation jobs when translation is switched OFF
     if (prev.translationEnabled && !next.translationEnabled && this.videoKey) {
-      this.cancelTranslationJobs(this.videoKey);
+      this.cancelTranslationJobs(this.videoKey, true);
     }
 
     // If model, backend, precision, mirror host, or source language changed while running,
@@ -259,6 +267,7 @@ class BiliAutoSubController {
     ) {
       this.cancelOffscreenJobs(this.videoKey);
       this.timeline.reset(this.videoKey);
+      this.clearStreamLiveCues();
       this.overlay.renderCues([], next);
       this.updateStatus({
         phase: next.audioCaptureMode === 'stream' ? 'running' : 'loading',
@@ -269,7 +278,17 @@ class BiliAutoSubController {
         bufferedUntilSec: 0,
         errorMessage: undefined,
       });
-      this.audioCoordinator.replayBufferedMse();
+      if (this.boundVideo && this.offscreenReady) {
+        chrome.runtime
+          .sendMessage({
+            type: 'UPDATE_PLAYHEAD',
+            target: 'offscreen',
+            videoKey: this.videoKey,
+            currentTimeSec: this.boundVideo.currentTime,
+          } satisfies RuntimeMessage)
+          .catch(() => {});
+      }
+      this.audioCoordinator.replayBufferedMse(this.boundVideo?.currentTime);
     }
 
     // Retroactively translate existing timeline cues when translation settings change
@@ -279,7 +298,10 @@ class BiliAutoSubController {
       prevTarget !== nextTarget || prev.translationEngine !== next.translationEngine;
     if (next.translationEnabled && (!prev.translationEnabled || targetOrEngineChanged)) {
       if (targetOrEngineChanged && this.videoKey) {
-        this.cancelTranslationJobs(this.videoKey);
+        const abortNllb =
+          prev.translationEngine !== next.translationEngine &&
+          next.translationEngine === 'chrome-builtin';
+        this.cancelTranslationJobs(this.videoKey, abortNllb);
       }
       void this.retranslateExistingCues(nextTarget);
     }
@@ -350,6 +372,23 @@ class BiliAutoSubController {
       this.audioCoordinator.attachVideo(refs.video, refs.videoKey);
     }
 
+    // If the player opened with a Bilibili native subtitle already active while our session is
+    // running (or settings.enabled is true on first load), pause AI subtitles immediately so the
+    // two subtitle layers never stack on top of each other.
+    if (
+      this.uiAdapter.isNativeSubtitleActive() &&
+      (this.sessionActive || this.settings.enabled) &&
+      !this.pausedByNative
+    ) {
+      this.pausedByNative = true;
+      if (this.sessionActive) {
+        void this.deactivateSession('paused');
+      } else {
+        this.updateStatus({ phase: 'paused' });
+      }
+      return;
+    }
+
     // If native subtitles loaded lazily after an auto-start session began, yield cleanly.
     if (
       refs.hasNativeSubtitle &&
@@ -415,7 +454,7 @@ class BiliAutoSubController {
 
   private handleVideoChanged(
     newVideoKey: string,
-    _refs: BilibiliPlayerRefs | null
+    refs: BilibiliPlayerRefs | null
   ): void {
     this.clearAutoStartTimer();
     const oldVideoKey = this.videoKey;
@@ -428,14 +467,25 @@ class BiliAutoSubController {
     }
 
     this.timeline.reset(newVideoKey);
+    this.clearStreamLiveCues();
     this.audioCoordinator.resetForVideo(newVideoKey);
     this.overlay.renderCues([], this.settings);
+
+    // If SPA navigated to a page without a video player (e.g. homepage), cleanly deactivate session.
+    if (!refs && this.sessionActive) {
+      void this.deactivateSession('idle');
+      return;
+    }
 
     this.updateStatus({
       phase: this.sessionActive ? 'running' : 'idle',
       detectedLanguage: undefined,
       bufferedUntilSec: 0,
       translationDownloadNeeded: null,
+      translationDownloadProgress: undefined,
+      translationDownloadFile: undefined,
+      translationPackDownloading: false,
+      translationPackProgress: undefined,
       errorMessage: undefined,
     });
     // Note: BilibiliObserver invokes onPlayerUpdate(refs) right after onVideoChanged
@@ -444,11 +494,15 @@ class BiliAutoSubController {
   private async activateSession(): Promise<void> {
     if (!this.refs) return;
 
+    const runId = ++this.sessionRunId;
     this.sessionActive = true;
     this.pausedByNative = false;
     this.overlay.setVisible(true);
 
     const ready = await this.ensureOffscreen();
+    if (runId !== this.sessionRunId || !this.sessionActive) {
+      return;
+    }
     if (!ready) {
       this.sessionActive = false;
       this.updateStatus({
@@ -469,15 +523,20 @@ class BiliAutoSubController {
       errorMessage: undefined,
     });
 
-    if (this.refs.video) {
+    if (this.refs?.video) {
       this.audioCoordinator.attachVideo(this.refs.video, this.videoKey);
     }
     await this.audioCoordinator.setActive(true, this.settings.audioCaptureMode);
+    if (runId !== this.sessionRunId || !this.sessionActive) {
+      await this.audioCoordinator.setActive(false, this.settings.audioCaptureMode);
+      return;
+    }
     this.startRenderLoop();
     this.syncUiAndOverlay();
   }
 
   private async deactivateSession(nextPhase: 'idle' | 'paused'): Promise<void> {
+    this.sessionRunId++;
     this.sessionActive = false;
     this.stopRenderLoop();
     await this.audioCoordinator.setActive(false, this.settings.audioCaptureMode);
@@ -486,6 +545,8 @@ class BiliAutoSubController {
     this.updateStatus({
       phase: nextPhase,
       audioMode: 'none',
+      translationDownloadProgress: undefined,
+      translationDownloadFile: undefined,
     });
     this.syncUiAndOverlay();
   }
@@ -522,9 +583,11 @@ class BiliAutoSubController {
 
   private readonly handleVideoTimeUpdate = (): void => {
     this.renderCurrentTimeCues();
+    // Keep offscreen playhead warm while loading/running so slow backends (WASM)
+    // always prioritize the live playback position instead of stale segments.
     if (this.sessionActive && this.boundVideo && this.videoKey && this.offscreenReady) {
       const now = Date.now();
-      if (now - this.lastPlayheadPushMs >= 2000) {
+      if (now - this.lastPlayheadPushMs >= 1000) {
         this.lastPlayheadPushMs = now;
         chrome.runtime
           .sendMessage({
@@ -541,6 +604,7 @@ class BiliAutoSubController {
   private readonly handleVideoSeeked = (): void => {
     if (!this.boundVideo) return;
     const targetSec = this.boundVideo.currentTime;
+    this.clearStreamLiveCues();
     this.audioCoordinator.handleSeek(targetSec);
     if (this.sessionActive && this.videoKey && this.offscreenReady) {
       chrome.runtime
@@ -586,10 +650,32 @@ class BiliAutoSubController {
     }
   }
 
+  private clearStreamLiveCues(): void {
+    this.streamLiveCues = [];
+    this.streamLiveExpiresAtMs = 0;
+  }
+
   private renderCurrentTimeCues(): void {
     if (!this.sessionActive || !this.boundVideo) return;
     const activeCues = this.timeline.getActiveCues(this.boundVideo.currentTime);
-    this.overlay.renderCues(activeCues, this.settings);
+    if (activeCues.length > 0) {
+      this.overlay.renderCues(activeCues, this.settings);
+      return;
+    }
+    if (
+      this.status.audioMode === 'stream' &&
+      this.streamLiveCues.length > 0 &&
+      Date.now() < this.streamLiveExpiresAtMs
+    ) {
+      // Pull fresh cue objects (with any async translations applied) from timeline store
+      const byId = new Map(this.timeline.getAllCues().map((c) => [c.id, c]));
+      const liveResolved = this.streamLiveCues
+        .map((c) => byId.get(c.id) ?? c)
+        .slice(-2);
+      this.overlay.renderCues(liveResolved, this.settings);
+      return;
+    }
+    this.overlay.renderCues([], this.settings);
   }
 
   private async dispatchFmp4Segment(seg: {
@@ -599,9 +685,10 @@ class BiliAutoSubController {
     startTimeSec: number;
     durationSec: number;
   }): Promise<void> {
-    if (!this.sessionActive || !this.videoKey) return;
+    const capturedVideoKey = this.videoKey;
+    if (!this.sessionActive || !capturedVideoKey) return;
     const ok = await this.ensureOffscreen();
-    if (!ok) return;
+    if (!ok || !this.sessionActive || this.videoKey !== capturedVideoKey) return;
 
     const jobId = `fmp4-${++this.jobSeq}-${seg.segmentId}`;
     chrome.runtime
@@ -609,7 +696,7 @@ class BiliAutoSubController {
         type: 'TRANSCRIBE_FMP4',
         target: 'offscreen',
         jobId,
-        videoKey: this.videoKey,
+        videoKey: capturedVideoKey,
         mimeType: seg.mimeType,
         fmp4Base64: seg.fmp4Base64,
         startTimeSec: seg.startTimeSec,
@@ -633,9 +720,10 @@ class BiliAutoSubController {
     startTimeSec: number;
     durationSec: number;
   }): Promise<void> {
-    if (!this.sessionActive || !this.videoKey) return;
+    const capturedVideoKey = this.videoKey;
+    if (!this.sessionActive || !capturedVideoKey) return;
     const ok = await this.ensureOffscreen();
-    if (!ok) return;
+    if (!ok || !this.sessionActive || this.videoKey !== capturedVideoKey) return;
 
     const jobId = `pcm-${++this.jobSeq}`;
     chrome.runtime
@@ -643,7 +731,7 @@ class BiliAutoSubController {
         type: 'TRANSCRIBE_PCM16',
         target: 'offscreen',
         jobId,
-        videoKey: this.videoKey,
+        videoKey: capturedVideoKey,
         pcm16Base64: chunk.pcm16Base64,
         sampleRate: chunk.sampleRate,
         startTimeSec: chunk.startTimeSec,
@@ -699,13 +787,14 @@ class BiliAutoSubController {
       .catch(() => {});
   }
 
-  private cancelTranslationJobs(videoKey?: string): void {
+  private cancelTranslationJobs(videoKey?: string, abortNllbDownload = false): void {
     if (!this.offscreenReady) return;
     chrome.runtime
       .sendMessage({
         type: 'CANCEL_TRANSLATION_JOBS',
         target: 'offscreen',
         videoKey,
+        abortNllbDownload,
       } satisfies RuntimeMessage)
       .catch(() => {});
   }
@@ -716,9 +805,20 @@ class BiliAutoSubController {
   ): Promise<void> {
     const chromeSrc = toChromeTranslatorCode(sourceLang);
     const chromeTgt = toChromeTranslatorCode(targetLang);
+    this.updateStatus({
+      translationPackDownloading: true,
+      translationPackProgress: 0,
+      errorMessage: undefined,
+    });
     const res = await this.audioCoordinator.requestPageTranslatorPrepare(
       chromeSrc,
-      chromeTgt
+      chromeTgt,
+      (progress) => {
+        this.updateStatus({
+          translationPackDownloading: true,
+          translationPackProgress: progress,
+        });
+      }
     );
     if (res.ok) {
       this.updateStatus({
@@ -726,6 +826,8 @@ class BiliAutoSubController {
         downloadKind: undefined,
         downloadProgress: undefined,
         downloadFile: undefined,
+        translationPackDownloading: false,
+        translationPackProgress: undefined,
         translationDownloadNeeded: null,
         errorMessage: undefined,
       });
@@ -744,8 +846,12 @@ class BiliAutoSubController {
         this.browserLanguage
       );
       void this.retranslateExistingCues(resolvedTarget);
-    } else if (res.error) {
-      this.updateStatus({ errorMessage: `翻译包下载失败：${res.error}` });
+    } else {
+      this.updateStatus({
+        translationPackDownloading: false,
+        translationPackProgress: undefined,
+        ...(res.error ? { errorMessage: `翻译包下载失败：${res.error}` } : {}),
+      });
     }
   }
 
@@ -787,7 +893,16 @@ class BiliAutoSubController {
 
       case 'CUES_READY_PUSH': {
         if (message.videoKey !== this.videoKey) return false;
+        if (message.audioMode === 'mse') {
+          this.audioCoordinator.resetMseDecodeFailures();
+        }
         this.timeline.upsertCues(message.cues);
+        if (message.audioMode === 'stream' && message.cues.length > 0) {
+          this.streamLiveCues = message.cues.slice(-2);
+          // Hold slightly longer when translation is enabled so async NLLB/Chrome translations land on-screen
+          this.streamLiveExpiresAtMs =
+            Date.now() + (this.settings.translationEnabled ? 8500 : 5500);
+        }
         const bufferedUntilSec = Math.max(
           this.status.bufferedUntilSec ?? 0,
           message.bufferedUntilSec ?? this.timeline.getMaxBufferedTime()
@@ -811,6 +926,9 @@ class BiliAutoSubController {
           this.browserLanguage
         );
         this.timeline.applyTranslations(message.translations, currentTarget);
+        if (this.status.audioMode === 'stream' && this.streamLiveCues.length > 0) {
+          this.streamLiveExpiresAtMs = Math.max(this.streamLiveExpiresAtMs, Date.now() + 4500);
+        }
         this.renderCurrentTimeCues();
         return false;
       }

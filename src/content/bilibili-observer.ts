@@ -269,6 +269,11 @@ export class BilibiliObserver {
     if (videoChanged) {
       this.lastVideoKey = currentKey;
       this.lastRefs = refs;
+      this.lastNativeCtrlCount = refs
+        ? Array.from(refs.controlBarRight.children).filter(
+            (child) => !child.classList.contains('bili-autosub-btn')
+          ).length
+        : -1;
       this.callbacks.onVideoChanged?.(currentKey, refs);
       if (refs) {
         this.callbacks.onPlayerUpdate?.(refs);

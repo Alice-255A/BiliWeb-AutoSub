@@ -64,6 +64,8 @@ export interface EngineStatus {
   downloadKind?: 'asr' | 'translation';
   downloadProgress?: number; // 0..100
   downloadFile?: string;
+  translationDownloadProgress?: number; // 0..100 background NLLB download without clobbering running ASR phase
+  translationDownloadFile?: string;
   detectedLanguage?: string;
   effectiveTargetLanguage?: string;
   translationEngine?: TranslationEngineUsed;
@@ -71,6 +73,8 @@ export interface EngineStatus {
     sourceLang: string;
     targetLang: string;
   } | null;
+  translationPackDownloading?: boolean;
+  translationPackProgress?: number; // 0..100
   audioMode?: 'mse' | 'stream' | 'none';
   bufferedUntilSec?: number;
   errorMessage?: string;
@@ -174,6 +178,7 @@ export type ContentToMainMessage =
       type: 'SET_CAPTURE_ACTIVE';
       active: boolean;
       flushBuffered?: boolean;
+      minStartTimeSec?: number;
     }
   | {
       source: typeof BILI_AUTOSUB_BRIDGE_SOURCE;
@@ -276,6 +281,7 @@ export type RuntimeMessage =
       target: 'offscreen';
       tabId?: number;
       videoKey?: string;
+      abortNllbDownload?: boolean;
     }
   | {
       type: 'SEEK_VIDEO_JOBS';
@@ -337,6 +343,7 @@ export type RuntimeMessage =
       cues: SubtitleCue[];
       detectedLanguage: string;
       bufferedUntilSec?: number;
+      audioMode?: 'mse' | 'stream';
     }
   | {
       type: 'TRANSLATED_CUES_PUSH';
