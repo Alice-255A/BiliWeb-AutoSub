@@ -83,6 +83,7 @@ export type AsrWorkerResponse =
       modelId?: AsrModelId;
       cues?: AsrRecognizedCue[];
       detectedLanguage?: string;
+      inferenceMs?: number;
     }
   | {
       type: 'RESULT';
@@ -964,6 +965,10 @@ async function handleTranscribe(
     configureOrtRuntime(req.ortBaseUrl);
   }
   await loadWhisperModel(req.settings.asrModelId, req.settings, req.requestId);
+  const inferStartMs =
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
 
   let history = videoLangHistories.get(req.videoKey);
   if (!history) {
@@ -1016,6 +1021,12 @@ async function handleTranscribe(
     }
   }
 
+  const inferEndMs =
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  const inferenceMs = Math.max(0, Math.round(inferEndMs - inferStartMs));
+
   return {
     type: 'RESULT',
     requestId: req.requestId,
@@ -1025,6 +1036,7 @@ async function handleTranscribe(
     modelId: loadedModelId ?? req.settings.asrModelId,
     cues: allCues,
     detectedLanguage: lastDetectedLang,
+    inferenceMs,
   };
 }
 

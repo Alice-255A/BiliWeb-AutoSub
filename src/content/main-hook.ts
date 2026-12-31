@@ -94,9 +94,27 @@ interface AudioBufferState {
   lastEndTimeSec: number;
 }
 
-const MAX_RING_BUFFER_BYTES = 12 * 1024 * 1024; // 12 MB cap per buffer
+const MAX_RING_BUFFER_BYTES = 32 * 1024 * 1024; // 32 MB cap per buffer
 const MAX_PENDING_MEDIA_BYTES = 4 * 1024 * 1024; // 4 MB safety cap for split moof+mdat
 const MAX_TRACKED_STATES = 6;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, errorMessage: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(errorMessage));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
 
 function normalizeAvailability(raw?: string): ChromeAvailability {
   switch (raw) {
@@ -241,22 +259,31 @@ function initMainHook(): void {
   }
 
   function flushAllRingBuffers(minStartTimeSec?: number): void {
-    // Prefer the most recently created audio SourceBuffer that has buffered segments.
-    // When replaying mid-playback (e.g. model/backend/precision switch), skip already-passed
-    // segments far behind the playhead so offscreen immediately transcribes the current scene!
+    // Merge across active audio SourceBuffers (newest first for dedup) so mid-video
+    // quality switches creating a second SourceBuffer never drop earlier/later ranges.
     const cutoff =
       typeof minStartTimeSec === 'number' && Number.isFinite(minStartTimeSec) && minStartTimeSec > 0
         ? minStartTimeSec
         : 0;
+    const mergedByBucket = new Map<number, BufferedSegment>();
     for (let i = trackedStates.length - 1; i >= 0; i--) {
       const state = trackedStates[i];
       if (state.ringBuffer.length === 0) continue;
       for (const seg of state.ringBuffer) {
         const segEnd = seg.startTimeSec + Math.max(0, seg.durationSec);
         if (cutoff > 0 && segEnd < cutoff) continue;
-        emitAudioSegment(seg);
+        const bucket = Math.round(seg.startTimeSec * 10);
+        if (!mergedByBucket.has(bucket)) {
+          mergedByBucket.set(bucket, seg);
+        }
       }
-      return;
+    }
+    if (mergedByBucket.size === 0) return;
+    const sorted = Array.from(mergedByBucket.values()).sort(
+      (a, b) => a.startTimeSec - b.startTimeSec
+    );
+    for (const seg of sorted) {
+      emitAudioSegment(seg);
     }
   }
 
@@ -738,10 +765,14 @@ function initMainHook(): void {
 
     try {
       if (!translatorCache.has(cacheKey)) {
-        const rawAvail = await api.availability({
-          sourceLanguage: src,
-          targetLanguage: tgt,
-        });
+        const rawAvail = await withTimeout(
+          api.availability({
+            sourceLanguage: src,
+            targetLanguage: tgt,
+          }),
+          5000,
+          'Chrome Translator availability check timed out'
+        );
         const avail = normalizeAvailability(rawAvail);
         if (avail === 'unavailable') {
           postToContent({
@@ -773,8 +804,16 @@ function initMainHook(): void {
         }
       }
 
-      const translator = await getOrCreateTranslator(src, tgt, requestId);
-      const translatedText = await translator.translate(text);
+      const translator = await withTimeout(
+        getOrCreateTranslator(src, tgt, requestId),
+        25000,
+        'Chrome Translator initialization timed out'
+      );
+      const translatedText = await withTimeout(
+        translator.translate(text),
+        10000,
+        'Chrome Translator request timed out'
+      );
       postToContent({
         source: BILI_AUTOSUB_BRIDGE_SOURCE,
         direction: 'main-to-content',

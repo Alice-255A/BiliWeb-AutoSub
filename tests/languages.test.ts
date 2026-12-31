@@ -84,5 +84,11 @@ describe('languages utilities', () => {
     const enHistory = ['en', 'en', 'en'];
     expect(stabilizeDetectedLanguage('en', '大家好', enHistory)).toBe('zh-Hans');
     expect(stabilizeDetectedLanguage('ko', '眼神可以活', enHistory)).toBe('zh-Hans');
+
+    // 2-char Hangul SFX hallucination inside an established Japanese video stays Japanese
+    const strongJaHistory = ['ja', 'ja', 'ja', 'ja', 'ja'];
+    expect(stabilizeDetectedLanguage('ko', '고기.', strongJaHistory)).toBe('ja');
+    // Longer genuine Korean utterance still switches cleanly to Korean
+    expect(stabilizeDetectedLanguage('ko', '안녕하세요', strongJaHistory)).toBe('ko');
   });
 });

@@ -53,6 +53,7 @@ class BiliAutoSubController {
   private userDisabledVideos = new Set<string>();
   private autoStartTimer: ReturnType<typeof setTimeout> | null = null;
   private jobSeq = 0;
+  private seekSeq = 0;
   private rafId: number | null = null;
   private offscreenReady = false;
   private lastPlayheadPushMs = 0;
@@ -585,18 +586,22 @@ class BiliAutoSubController {
     this.renderCurrentTimeCues();
     // Keep offscreen playhead warm while loading/running so slow backends (WASM)
     // always prioritize the live playback position instead of stale segments.
-    if (this.sessionActive && this.boundVideo && this.videoKey && this.offscreenReady) {
+    if (this.sessionActive && this.boundVideo && this.videoKey) {
+      const currentTime = this.boundVideo.currentTime;
       const now = Date.now();
       if (now - this.lastPlayheadPushMs >= 1000) {
         this.lastPlayheadPushMs = now;
-        chrome.runtime
-          .sendMessage({
-            type: 'UPDATE_PLAYHEAD',
-            target: 'offscreen',
-            videoKey: this.videoKey,
-            currentTimeSec: this.boundVideo.currentTime,
-          } satisfies RuntimeMessage)
-          .catch(() => {});
+        this.audioCoordinator.handlePlayheadAdvance(currentTime);
+        if (this.offscreenReady) {
+          chrome.runtime
+            .sendMessage({
+              type: 'UPDATE_PLAYHEAD',
+              target: 'offscreen',
+              videoKey: this.videoKey,
+              currentTimeSec: currentTime,
+            } satisfies RuntimeMessage)
+            .catch(() => {});
+        }
       }
     }
   };
@@ -604,6 +609,7 @@ class BiliAutoSubController {
   private readonly handleVideoSeeked = (): void => {
     if (!this.boundVideo) return;
     const targetSec = this.boundVideo.currentTime;
+    const seekSeq = ++this.seekSeq;
     this.clearStreamLiveCues();
     this.audioCoordinator.handleSeek(targetSec);
     if (this.sessionActive && this.videoKey && this.offscreenReady) {
@@ -614,7 +620,21 @@ class BiliAutoSubController {
           videoKey: this.videoKey,
           currentTimeSec: targetSec,
         } satisfies RuntimeMessage)
-        .catch(() => {});
+        .then((res) => {
+          if (seekSeq !== this.seekSeq || !this.sessionActive) return;
+          const cancelledKeys =
+            res && typeof res === 'object' && Array.isArray((res as { cancelledSegmentKeys?: unknown }).cancelledSegmentKeys)
+              ? ((res as { cancelledSegmentKeys: string[] }).cancelledSegmentKeys)
+              : undefined;
+          this.audioCoordinator.handleSeekSettled(targetSec, cancelledKeys);
+        })
+        .catch(() => {
+          if (seekSeq === this.seekSeq && this.sessionActive) {
+            this.audioCoordinator.handleSeekSettled(targetSec);
+          }
+        });
+    } else if (this.sessionActive) {
+      this.audioCoordinator.handleSeekSettled(targetSec);
     }
     this.renderCurrentTimeCues();
   };
@@ -628,6 +648,9 @@ class BiliAutoSubController {
   private readonly handleVideoPause = (): void => {
     this.stopRenderLoop();
     this.renderCurrentTimeCues();
+    if (this.sessionActive && this.boundVideo) {
+      this.audioCoordinator.handlePlayheadAdvance(this.boundVideo.currentTime);
+    }
   };
 
   private startRenderLoop(): void {
@@ -679,6 +702,8 @@ class BiliAutoSubController {
   }
 
   private async dispatchFmp4Segment(seg: {
+    jobId: string;
+    segmentKey: string;
     segmentId: string;
     mimeType: string;
     fmp4Base64: string;
@@ -686,16 +711,22 @@ class BiliAutoSubController {
     durationSec: number;
   }): Promise<void> {
     const capturedVideoKey = this.videoKey;
-    if (!this.sessionActive || !capturedVideoKey) return;
+    if (!this.sessionActive || !capturedVideoKey) {
+      this.audioCoordinator.handleMseJobSettled(seg.segmentKey, seg.jobId, 'cancelled');
+      return;
+    }
     const ok = await this.ensureOffscreen();
-    if (!ok || !this.sessionActive || this.videoKey !== capturedVideoKey) return;
+    if (!ok || !this.sessionActive || this.videoKey !== capturedVideoKey) {
+      this.audioCoordinator.handleMseJobSettled(seg.segmentKey, seg.jobId, 'cancelled');
+      return;
+    }
 
-    const jobId = `fmp4-${++this.jobSeq}-${seg.segmentId}`;
     chrome.runtime
       .sendMessage({
         type: 'TRANSCRIBE_FMP4',
         target: 'offscreen',
-        jobId,
+        jobId: seg.jobId,
+        segmentKey: seg.segmentKey,
         videoKey: capturedVideoKey,
         mimeType: seg.mimeType,
         fmp4Base64: seg.fmp4Base64,
@@ -707,6 +738,7 @@ class BiliAutoSubController {
       } satisfies RuntimeMessage)
       .catch((err) => {
         this.offscreenReady = false;
+        this.audioCoordinator.handleMseJobSettled(seg.segmentKey, seg.jobId, 'cancelled');
         this.updateStatus({
           phase: 'error',
           errorMessage: err instanceof Error ? err.message : String(err),
@@ -891,6 +923,29 @@ class BiliAutoSubController {
         return false;
       }
 
+      case 'MSE_JOB_SETTLED_PUSH': {
+        if (message.videoKey !== this.videoKey) return false;
+        this.audioCoordinator.handleMseJobSettled(
+          message.segmentKey,
+          message.jobId,
+          message.outcome,
+          message.asrDurationMs
+        );
+        if (message.outcome === 'done' && this.sessionActive) {
+          const contiguousUntil = this.audioCoordinator.getContiguousBufferedUntilSec(
+            this.boundVideo?.currentTime ?? 0
+          );
+          if (
+            typeof contiguousUntil === 'number' &&
+            contiguousUntil > 0 &&
+            Math.abs(contiguousUntil - (this.status.bufferedUntilSec ?? 0)) >= 0.5
+          ) {
+            this.updateStatus({ bufferedUntilSec: contiguousUntil }, true);
+          }
+        }
+        return false;
+      }
+
       case 'CUES_READY_PUSH': {
         if (message.videoKey !== this.videoKey) return false;
         if (message.audioMode === 'mse') {
@@ -903,10 +958,19 @@ class BiliAutoSubController {
           this.streamLiveExpiresAtMs =
             Date.now() + (this.settings.translationEnabled ? 8500 : 5500);
         }
-        const bufferedUntilSec = Math.max(
-          this.status.bufferedUntilSec ?? 0,
-          message.bufferedUntilSec ?? this.timeline.getMaxBufferedTime()
-        );
+        const contiguousUntil =
+          message.audioMode === 'mse'
+            ? this.audioCoordinator.getContiguousBufferedUntilSec(
+                this.boundVideo?.currentTime ?? 0
+              )
+            : null;
+        const bufferedUntilSec =
+          typeof contiguousUntil === 'number' && contiguousUntil > 0
+            ? contiguousUntil
+            : Math.max(
+                this.status.bufferedUntilSec ?? 0,
+                message.bufferedUntilSec ?? this.timeline.getMaxBufferedTime()
+              );
         this.updateStatus({
           phase: this.sessionActive ? 'running' : this.status.phase,
           ...(message.detectedLanguage && message.detectedLanguage !== 'unknown'

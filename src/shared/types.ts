@@ -237,6 +237,7 @@ export type RuntimeMessage =
       type: 'TRANSCRIBE_FMP4';
       target: 'offscreen';
       jobId: string;
+      segmentKey?: string;
       tabId?: number;
       videoKey: string;
       mimeType: string;
@@ -335,6 +336,17 @@ export type RuntimeMessage =
       videoKey: string;
       mimeType?: string;
       error: string;
+    }
+  | {
+      type: 'MSE_JOB_SETTLED_PUSH';
+      tabId?: number;
+      videoKey: string;
+      jobId: string;
+      segmentKey?: string;
+      startTimeSec: number;
+      durationSec: number;
+      outcome: 'done' | 'skipped' | 'cancelled' | 'failed';
+      asrDurationMs?: number;
     }
   | {
       type: 'CUES_READY_PUSH';

@@ -32,17 +32,19 @@ const ALL_TRACKED_MODEL_IDS: readonly string[] = [
 
 interface QueuedJob {
   id: string;
+  segmentKey?: string;
   tabId?: number;
   videoKey: string;
   startTimeSec?: number;
   endTimeSec?: number;
   cancelled: boolean;
   cancel?: () => void;
+  onCancel?: () => void;
   run: (isCancelled: () => boolean) => Promise<void>;
 }
 
-const MAX_QUEUED_JOBS_PER_VIDEO = 10;
-const MAX_QUEUED_TRANSLATION_JOBS_PER_VIDEO = 6;
+const MAX_QUEUED_JOBS_PER_VIDEO = 40;
+const MAX_QUEUED_TRANSLATION_JOBS_PER_VIDEO = 40;
 
 const audioDecoder = new OffscreenAudioDecoder();
 
@@ -331,7 +333,9 @@ function enqueueJob(job: QueuedJob): void {
       }
     }
     const dropIdx = sameVideoIndices[worstIdxPos];
-    jobQueue[dropIdx].cancelled = true;
+    const dropped = jobQueue[dropIdx];
+    dropped.cancelled = true;
+    dropped.onCancel?.();
     jobQueue.splice(dropIdx, 1);
     sameVideoIndices.splice(worstIdxPos, 1);
     for (let k = worstIdxPos; k < sameVideoIndices.length; k++) {
@@ -363,7 +367,11 @@ async function drainQueue(): Promise<void> {
   try {
     while (jobQueue.length > 0) {
       const next = dequeueNextPrioritizedJob();
-      if (!next || next.cancelled) continue;
+      if (!next) continue;
+      if (next.cancelled) {
+        next.onCancel?.();
+        continue;
+      }
 
       activeJob = next;
 
@@ -530,6 +538,7 @@ function cancelVideoJobs(tabId?: number, videoKey?: string): void {
   for (let i = jobQueue.length - 1; i >= 0; i--) {
     if (matchesJobFilter(jobQueue[i], tabId, videoKey)) {
       jobQueue[i].cancelled = true;
+      jobQueue[i].onCancel?.();
       jobQueue.splice(i, 1);
     }
   }
@@ -537,6 +546,7 @@ function cancelVideoJobs(tabId?: number, videoKey?: string): void {
   if (activeJob && matchesJobFilter(activeJob, tabId, videoKey)) {
     activeJob.cancelled = true;
     activeJob.cancel?.();
+    activeJob.onCancel?.();
   }
 
   cancelTranslationJobs(tabId, videoKey);
@@ -564,8 +574,9 @@ function handleSeekVideoJobs(
   tabId: number | undefined,
   videoKey: string,
   currentTimeSec: number
-): void {
+): string[] {
   tabPlayheads.set(playheadKey(tabId, videoKey), Math.max(0, currentTimeSec));
+  const cancelledSegmentKeys: string[] = [];
 
   for (let i = jobQueue.length - 1; i >= 0; i--) {
     const job = jobQueue[i];
@@ -574,6 +585,10 @@ function handleSeekVideoJobs(
     const end = job.endTimeSec ?? job.startTimeSec;
     if (end < currentTimeSec - 2.0 || job.startTimeSec > currentTimeSec + 45.0) {
       job.cancelled = true;
+      if (job.segmentKey) {
+        cancelledSegmentKeys.push(job.segmentKey);
+      }
+      job.onCancel?.();
       jobQueue.splice(i, 1);
     }
   }
@@ -586,21 +601,17 @@ function handleSeekVideoJobs(
     const end = activeJob.endTimeSec ?? activeJob.startTimeSec;
     if (end < currentTimeSec - 8.0 || activeJob.startTimeSec > currentTimeSec + 20.0) {
       activeJob.cancelled = true;
+      if (activeJob.segmentKey) {
+        cancelledSegmentKeys.push(activeJob.segmentKey);
+      }
       activeJob.cancel?.();
+      activeJob.onCancel?.();
     }
   }
 
-  // Also prune far-away pending translation jobs on seek so newly seeked cues translate immediately
-  for (let i = translationQueue.length - 1; i >= 0; i--) {
-    const job = translationQueue[i];
-    if (!matchesJobFilter(job, tabId, videoKey)) continue;
-    if (typeof job.startTimeSec !== 'number') continue;
-    const end = job.endTimeSec ?? job.startTimeSec;
-    if (end < currentTimeSec - 2.0 || job.startTimeSec > currentTimeSec + 45.0) {
-      job.cancelled = true;
-      translationQueue.splice(i, 1);
-    }
-  }
+  // Keep queued translation jobs intact (dequeueNextPrioritizedTranslationJob already prioritizes
+  // the new playhead first); only preempt an in-flight far-away translation job so the seeked
+  // scene translates without waiting behind distant cues.
   if (
     activeTranslationJob &&
     matchesJobFilter(activeTranslationJob, tabId, videoKey) &&
@@ -612,6 +623,8 @@ function handleSeekVideoJobs(
       activeTranslationJob.cancel?.();
     }
   }
+
+  return cancelledSegmentKeys;
 }
 
 async function runCueTranslationBatch(params: {
@@ -716,6 +729,11 @@ async function runCueTranslationBatch(params: {
   );
 }
 
+interface TranscriptionPipelineResult {
+  outcome: 'done' | 'skipped' | 'cancelled';
+  inferenceMs?: number;
+}
+
 async function runTranscriptionPipeline(params: {
   jobId: string;
   tabId?: number;
@@ -727,7 +745,7 @@ async function runTranscriptionPipeline(params: {
   browserLanguage: string;
   audioMode: 'mse' | 'stream';
   isCancelled: () => boolean;
-}): Promise<void> {
+}): Promise<TranscriptionPipelineResult> {
   const {
     jobId,
     tabId,
@@ -747,18 +765,18 @@ async function runTranscriptionPipeline(params: {
     browserLanguage
   );
 
-  if (isCancelled()) return;
+  if (isCancelled()) return { outcome: 'cancelled' };
 
   // Skip already-passed segments that finished well behind the current playhead when
-  // WASM or a busy worker was catching up (prevents wasting CPU transcribing old scenes
-  // whose subtitles would never be seen on screen!).
+  // WASM or a busy worker was catching up (AudioCoordinator keeps skipped segments pending
+  // in case the user rewinds to them later).
   const currentPlayhead = getPlayheadFor(tabId, videoKey);
   if (
     audioMode === 'mse' &&
     currentPlayhead > 5 &&
-    startTimeSec + Math.max(0, durationSec) < currentPlayhead - 2.0
+    startTimeSec + Math.max(0, durationSec) < currentPlayhead - 3.0
   ) {
-    return;
+    return { outcome: 'skipped' };
   }
 
   const speechChunks: AsrSpeechChunkInput[] = audioDecoder.segmentSpeech(
@@ -780,7 +798,7 @@ async function runTranscriptionPipeline(params: {
       },
       videoKey
     );
-    return;
+    return { outcome: 'done', inferenceMs: 0 };
   }
 
   const ownedChunks: AsrSpeechChunkInput[] = speechChunks.map((c) => ({
@@ -802,11 +820,13 @@ async function runTranscriptionPipeline(params: {
     { tabId, videoKey, isPreload: false }
   );
 
-  if (isCancelled()) return;
+  if (isCancelled()) return { outcome: 'cancelled' };
 
   if (!asrRes.ok) {
     throw new Error(asrRes.error);
   }
+
+  const inferenceMs = asrRes.inferenceMs;
 
   currentBackend = asrRes.backend ?? currentBackend;
   currentDtypeLabel = asrRes.dtypeLabel ?? currentDtypeLabel;
@@ -834,7 +854,7 @@ async function runTranscriptionPipeline(params: {
   const now = Date.now();
 
   for (let i = 0; i < rawCues.length; i++) {
-    if (isCancelled()) return;
+    if (isCancelled()) return { outcome: 'cancelled' };
     const raw = rawCues[i];
     const cueLang = raw.detectedLang || detectedLanguage;
     // Whisper frequently mixes Traditional Chinese characters into Mandarin (<|zh|>) transcripts;
@@ -900,7 +920,7 @@ async function runTranscriptionPipeline(params: {
     cues.push(cue);
   }
 
-  if (isCancelled()) return;
+  if (isCancelled()) return { outcome: 'cancelled' };
 
   // Push recognized cues IMMEDIATELY so subtitles render with zero translation blocking
   if (cues.length > 0) {
@@ -962,6 +982,8 @@ async function runTranscriptionPipeline(params: {
       },
     });
   }
+
+  return { outcome: 'done', inferenceMs };
 }
 
 async function getModelCacheStatus(): Promise<ModelCacheEntry[]> {
@@ -1142,13 +1164,35 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
       if (typeof message.playheadSec === 'number' && Number.isFinite(message.playheadSec)) {
         tabPlayheads.set(playheadKey(tabId, message.videoKey), Math.max(0, message.playheadSec));
       }
+      let settled = false;
+      const emitSettled = (
+        outcome: 'done' | 'skipped' | 'cancelled' | 'failed',
+        asrDurationMs?: number
+      ) => {
+        if (settled) return;
+        settled = true;
+        pushRuntimeMessage({
+          type: 'MSE_JOB_SETTLED_PUSH',
+          tabId,
+          videoKey: message.videoKey,
+          jobId: message.jobId,
+          segmentKey: message.segmentKey,
+          startTimeSec: message.startTimeSec,
+          durationSec: message.durationSec,
+          outcome,
+          asrDurationMs,
+        });
+      };
+
       enqueueJob({
         id: message.jobId,
+        segmentKey: message.segmentKey,
         tabId,
         videoKey: message.videoKey,
         startTimeSec: message.startTimeSec,
         endTimeSec: message.startTimeSec + Math.max(0, message.durationSec),
         cancelled: false,
+        onCancel: () => emitSettled('cancelled'),
         run: async (isCancelled) => {
           let pcm16k: Float32Array;
           try {
@@ -1156,7 +1200,10 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
               message.fmp4Base64
             );
           } catch (decodeErr) {
-            if (isCancelled()) return;
+            if (isCancelled()) {
+              emitSettled('cancelled');
+              return;
+            }
             const errMsg = decodeErr instanceof Error ? decodeErr.message : String(decodeErr);
             pushRuntimeMessage({
               type: 'AUDIO_DECODE_FAILED_PUSH',
@@ -1165,21 +1212,31 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
               mimeType: message.mimeType,
               error: errMsg,
             });
+            emitSettled('failed');
             return;
           }
-          if (isCancelled()) return;
-          await runTranscriptionPipeline({
-            jobId: message.jobId,
-            tabId,
-            videoKey: message.videoKey,
-            pcm16k,
-            startTimeSec: message.startTimeSec,
-            durationSec: message.durationSec,
-            settings: message.settings,
-            browserLanguage: message.browserLanguage,
-            audioMode: 'mse',
-            isCancelled,
-          });
+          if (isCancelled()) {
+            emitSettled('cancelled');
+            return;
+          }
+          try {
+            const res = await runTranscriptionPipeline({
+              jobId: message.jobId,
+              tabId,
+              videoKey: message.videoKey,
+              pcm16k,
+              startTimeSec: message.startTimeSec,
+              durationSec: message.durationSec,
+              settings: message.settings,
+              browserLanguage: message.browserLanguage,
+              audioMode: 'mse',
+              isCancelled,
+            });
+            emitSettled(res.outcome, res.inferenceMs);
+          } catch (err) {
+            emitSettled(isCancelled() ? 'cancelled' : 'failed');
+            throw err;
+          }
         },
       });
       sendResponse({ ok: true, queued: true, jobId: message.jobId });
@@ -1268,8 +1325,12 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
 
     case 'SEEK_VIDEO_JOBS': {
       const tabId = message.tabId ?? sender.tab?.id;
-      handleSeekVideoJobs(tabId, message.videoKey, message.currentTimeSec);
-      sendResponse({ ok: true });
+      const cancelledSegmentKeys = handleSeekVideoJobs(
+        tabId,
+        message.videoKey,
+        message.currentTimeSec
+      );
+      sendResponse({ ok: true, cancelledSegmentKeys });
       return false;
     }
 

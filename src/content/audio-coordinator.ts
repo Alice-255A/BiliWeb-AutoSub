@@ -7,11 +7,30 @@ import {
 } from '@/shared/types';
 
 export interface Fmp4SegmentPayload {
+  jobId: string;
+  segmentKey: string;
   segmentId: string;
   mimeType: string;
   fmp4Base64: string;
   startTimeSec: number;
   durationSec: number;
+}
+
+export type MseJobSettlementOutcome = 'done' | 'skipped' | 'cancelled' | 'failed';
+
+interface BufferedMseEntry {
+  key: string;
+  segmentId: string;
+  mimeType: string;
+  fmp4Bytes: Uint8Array;
+  startTimeSec: number;
+  durationSec: number;
+  endTimeSec: number;
+  byteLength: number;
+  status: 'pending' | 'in_flight' | 'done';
+  inFlightJobId: string | null;
+  dispatchedAtMs: number;
+  failCount: number;
 }
 
 export interface PcmChunkPayload {
@@ -52,7 +71,13 @@ interface PageTranslatorBridgeResult {
 
 const MSE_FALLBACK_PLAYING_MS = 3500;
 const MSE_FALLBACK_POLL_MS = 250;
-const MAX_SEEN_MSE_KEYS = 2500;
+const MAX_LOCAL_MSE_BYTES = 24 * 1024 * 1024; // 24 MB local MSE cache per video
+const MAX_IN_FLIGHT_MSE_FAST = 4; // Keep WebGPU pipeline saturated without overflowing offscreen
+const MAX_IN_FLIGHT_MSE_SLOW = 1; // Single in-flight job on slow CPU/WASM avoids stale queue lag behind playhead
+const SLOW_ASR_THRESHOLD_SEC = 2.5;
+const MAX_MSE_RETRIES_PER_SEGMENT = 2;
+const STALE_IN_FLIGHT_RESET_MS = 180_000;
+const EMPTY_UINT8 = new Uint8Array(0);
 
 const PCM_MIN_CHUNK_SEC = 3.5;
 const PCM_MAX_CHUNK_SEC = 6.0;
@@ -68,9 +93,12 @@ export class AudioCoordinator {
   private currentMode: 'mse' | 'stream' | 'none' = 'none';
   private destroyed = false;
 
-  // MSE capture state
+  // MSE capture & sliding-window dispatch state
   private receivedMseSegment = false;
-  private readonly seenMseKeys = new Set<string>();
+  private readonly bufferedMseSegments = new Map<string, BufferedMseEntry>();
+  private totalLocalMseBytes = 0;
+  private mseJobSeq = 0;
+  private ewmaAsrSec: number | null = null;
   private fallbackTimer: ReturnType<typeof setInterval> | null = null;
   private playingElapsedMs = 0;
 
@@ -152,8 +180,9 @@ export class AudioCoordinator {
         type: 'SET_CAPTURE_ACTIVE',
         active: false,
       });
-      // Clear seenMseKeys on deactivate so re-enabling replays segments canceled while inactive.
-      this.seenMseKeys.clear();
+      // Revert any interrupted in-flight jobs back to pending so re-enabling resumes cleanly,
+      // while keeping already-completed segments marked 'done' (their cues remain in TimelineStore).
+      this.revertAllInFlightToPending();
       this.stopStreamCapture();
       this.setAudioMode('none');
       return;
@@ -184,6 +213,7 @@ export class AudioCoordinator {
       if (this.receivedMseSegment) {
         this.setAudioMode('mse');
       }
+      this.pumpMseDispatch();
       return;
     }
 
@@ -199,6 +229,7 @@ export class AudioCoordinator {
     if (this.receivedMseSegment) {
       this.stopStreamCapture();
       this.setAudioMode('mse');
+      this.pumpMseDispatch();
     } else if (!this.streamRunning && !this.streamStarting) {
       this.startMseFallbackMonitor();
     }
@@ -206,7 +237,8 @@ export class AudioCoordinator {
 
   resetForVideo(videoKey: string): void {
     this.videoKey = videoKey;
-    this.seenMseKeys.clear();
+    this.clearLocalMseBuffer();
+    this.ewmaAsrSec = null;
     this.receivedMseSegment = false;
     this.mseDecodeFailures = 0;
     this.mseDowngradedToStream = false;
@@ -253,19 +285,160 @@ export class AudioCoordinator {
     }
   }
 
-  replayBufferedMse(minStartTimeSec?: number): void {
+  replayBufferedMse(_minStartTimeSec?: number): void {
     if (this.destroyed || !this.active || this.captureMode === 'stream') return;
-    this.seenMseKeys.clear();
+    // Clear local segment state and replay the full main-hook ring buffer;
+    // pumpMseDispatch() prioritizes current video.currentTime first while keeping
+    // earlier segments pending so rewinding after a model switch still works!
+    this.clearLocalMseBuffer();
+    this.ewmaAsrSec = null;
     this.postToMain({
       source: BILI_AUTOSUB_BRIDGE_SOURCE,
       direction: 'content-to-main',
       type: 'SET_CAPTURE_ACTIVE',
       active: true,
       flushBuffered: true,
-      ...(typeof minStartTimeSec === 'number' && Number.isFinite(minStartTimeSec)
-        ? { minStartTimeSec: Math.max(0, minStartTimeSec - 5) }
-        : {}),
     });
+  }
+
+  handleMseJobSettled(
+    segmentKey: string | undefined,
+    jobId: string,
+    outcome: MseJobSettlementOutcome,
+    asrDurationMs?: number
+  ): void {
+    if (this.destroyed) return;
+
+    const entry = segmentKey ? this.bufferedMseSegments.get(segmentKey) : undefined;
+    if (entry) {
+      // Ignore stale settlement from an older jobId when a newer dispatch is already in flight
+      if (
+        entry.status === 'in_flight' &&
+        entry.inFlightJobId &&
+        jobId &&
+        entry.inFlightJobId !== jobId
+      ) {
+        return;
+      }
+
+      if (outcome === 'done') {
+        entry.status = 'done';
+        entry.inFlightJobId = null;
+        if (entry.byteLength > 0) {
+          this.totalLocalMseBytes = Math.max(0, this.totalLocalMseBytes - entry.byteLength);
+          entry.fmp4Bytes = EMPTY_UINT8;
+          entry.byteLength = 0;
+        }
+        if (
+          typeof asrDurationMs === 'number' &&
+          Number.isFinite(asrDurationMs) &&
+          asrDurationMs > 0
+        ) {
+          const sampleSec = Math.max(0.05, Math.min(20, asrDurationMs / 1000));
+          this.ewmaAsrSec =
+            this.ewmaAsrSec === null
+              ? sampleSec
+              : this.ewmaAsrSec * 0.65 + sampleSec * 0.35;
+        }
+      } else if (outcome === 'cancelled' || outcome === 'skipped') {
+        if (entry.status === 'in_flight') {
+          entry.status = 'pending';
+          entry.inFlightJobId = null;
+        }
+      } else if (outcome === 'failed') {
+        if (entry.status === 'in_flight') {
+          entry.inFlightJobId = null;
+          entry.failCount += 1;
+          if (entry.failCount >= MAX_MSE_RETRIES_PER_SEGMENT) {
+            entry.status = 'done';
+            if (entry.byteLength > 0) {
+              this.totalLocalMseBytes = Math.max(0, this.totalLocalMseBytes - entry.byteLength);
+              entry.fmp4Bytes = EMPTY_UINT8;
+              entry.byteLength = 0;
+            }
+          } else {
+            entry.status = 'pending';
+          }
+        }
+      }
+    }
+
+    this.pumpMseDispatch();
+  }
+
+  handlePlayheadAdvance(_currentTimeSec: number): void {
+    if (this.destroyed || !this.active || this.captureMode === 'stream' || this.mseDowngradedToStream) {
+      return;
+    }
+    this.recoverStaleInFlightEntries();
+    this.pumpMseDispatch();
+  }
+
+  handleSeekSettled(currentTimeSec: number, cancelledSegmentKeys?: string[]): void {
+    if (this.destroyed || !this.active || this.captureMode === 'stream' || this.mseDowngradedToStream) {
+      return;
+    }
+
+    if (Array.isArray(cancelledSegmentKeys)) {
+      for (const key of cancelledSegmentKeys) {
+        const entry = this.bufferedMseSegments.get(key);
+        if (entry && entry.status === 'in_flight') {
+          entry.status = 'pending';
+          entry.inFlightJobId = null;
+        }
+      }
+    }
+
+    // If we have no local entry covering the seeked region (e.g. evicted or missed),
+    // ask main-hook to replay any buffered segments around the target timestamp (idempotent).
+    const safeSec = Math.max(0, Number.isFinite(currentTimeSec) ? currentTimeSec : 0);
+    let hasCoverageNearTarget = false;
+    for (const entry of this.bufferedMseSegments.values()) {
+      if (entry.startTimeSec <= safeSec + 5 && entry.endTimeSec >= safeSec - 1) {
+        hasCoverageNearTarget = true;
+        break;
+      }
+    }
+    if (!hasCoverageNearTarget && this.receivedMseSegment) {
+      this.postToMain({
+        source: BILI_AUTOSUB_BRIDGE_SOURCE,
+        direction: 'content-to-main',
+        type: 'SET_CAPTURE_ACTIVE',
+        active: true,
+        flushBuffered: true,
+        minStartTimeSec: Math.max(0, safeSec - 5),
+      });
+    }
+
+    this.pumpMseDispatch();
+  }
+
+  getContiguousBufferedUntilSec(playheadSec: number): number | null {
+    if (this.bufferedMseSegments.size === 0) return null;
+    const safePlayhead = Math.max(0, Number.isFinite(playheadSec) ? playheadSec : 0);
+    const doneRanges = Array.from(this.bufferedMseSegments.values())
+      .filter((e) => e.status === 'done')
+      .sort((a, b) => a.startTimeSec - b.startTimeSec);
+    if (doneRanges.length === 0) return 0;
+
+    // Advance frontier contiguously across completed segments starting at or covering playhead
+    let frontier = safePlayhead;
+    let matchedAny = false;
+    for (const seg of doneRanges) {
+      if (seg.endTimeSec < safePlayhead - 1.5) continue;
+      if (seg.startTimeSec <= frontier + 1.2) {
+        matchedAny = true;
+        if (seg.endTimeSec > frontier) {
+          frontier = seg.endTimeSec;
+        }
+      } else if (matchedAny) {
+        break;
+      } else {
+        // Playhead is in a gap before the next done segment; don't over-report buffered time
+        break;
+      }
+    }
+    return matchedAny ? frontier : 0;
   }
 
   resetMseDecodeFailures(): void {
@@ -370,7 +543,7 @@ export class AudioCoordinator {
         text,
       }),
       true,
-      30000
+      15000
     ).then((res) => ({
       ok: res.ok,
       translatedText: res.translatedText,
@@ -403,9 +576,143 @@ export class AudioCoordinator {
       this.pendingPageRequests.delete(reqId);
     }
 
-    this.seenMseKeys.clear();
+    this.clearLocalMseBuffer();
     this.video = null;
     this.setAudioMode('none');
+  }
+
+  private clearLocalMseBuffer(): void {
+    this.bufferedMseSegments.clear();
+    this.totalLocalMseBytes = 0;
+  }
+
+  private revertAllInFlightToPending(): void {
+    for (const entry of this.bufferedMseSegments.values()) {
+      if (entry.status === 'in_flight') {
+        entry.status = 'pending';
+        entry.inFlightJobId = null;
+      }
+    }
+  }
+
+  private recoverStaleInFlightEntries(): void {
+    const now = Date.now();
+    for (const entry of this.bufferedMseSegments.values()) {
+      if (
+        entry.status === 'in_flight' &&
+        entry.dispatchedAtMs > 0 &&
+        now - entry.dispatchedAtMs > STALE_IN_FLIGHT_RESET_MS
+      ) {
+        entry.status = 'pending';
+        entry.inFlightJobId = null;
+      }
+    }
+  }
+
+  private evictLocalMseIfNeeded(playheadSec: number): void {
+    while (this.totalLocalMseBytes > MAX_LOCAL_MSE_BYTES) {
+      let victimKey: string | null = null;
+      let victimScore = Number.NEGATIVE_INFINITY;
+
+      for (const entry of this.bufferedMseSegments.values()) {
+        if (entry.status === 'in_flight' || entry.byteLength === 0) continue;
+        // Prefer evicting segments strictly behind playhead (furthest in the past first).
+        // Only evict future segments if total bytes still exceed 24MB with nothing behind playhead.
+        const isBehind = entry.endTimeSec < playheadSec - 2;
+        const score = isBehind
+          ? 1_000_000 + (playheadSec - entry.endTimeSec)
+          : entry.startTimeSec - playheadSec;
+        if (score > victimScore) {
+          victimScore = score;
+          victimKey = entry.key;
+        }
+      }
+
+      if (!victimKey) break;
+      const victim = this.bufferedMseSegments.get(victimKey);
+      if (!victim) break;
+      this.totalLocalMseBytes = Math.max(0, this.totalLocalMseBytes - victim.byteLength);
+      this.bufferedMseSegments.delete(victimKey);
+    }
+  }
+
+  private pumpMseDispatch(): void {
+    if (
+      this.destroyed ||
+      !this.active ||
+      this.captureMode === 'stream' ||
+      this.mseDowngradedToStream
+    ) {
+      return;
+    }
+
+    let inFlightCount = 0;
+    for (const entry of this.bufferedMseSegments.values()) {
+      if (entry.status === 'in_flight') {
+        inFlightCount++;
+      }
+    }
+
+    const isSlowBackend =
+      this.ewmaAsrSec !== null && this.ewmaAsrSec >= SLOW_ASR_THRESHOLD_SEC;
+    const maxInFlight = isSlowBackend ? MAX_IN_FLIGHT_MSE_SLOW : MAX_IN_FLIGHT_MSE_FAST;
+
+    while (inFlightCount < maxInFlight) {
+      const v = this.video;
+      const playhead =
+        v && Number.isFinite(v.currentTime) ? Math.max(0, v.currentTime) : 0;
+      const isPaused = Boolean(v?.paused);
+      const playbackRate =
+        v && Number.isFinite(v.playbackRate) && v.playbackRate > 0 ? v.playbackRate : 1;
+
+      // On slow backends (e.g. CPU WASM) during live playback, lead ahead of playhead so each
+      // transcribed segment lands BEFORE the video passes it instead of tail-chasing expired scenes.
+      // When paused or on fast WebGPU, lead is 0 so the exact current frame transcribes immediately.
+      const effectiveLeadSec =
+        !isPaused && isSlowBackend && this.ewmaAsrSec !== null
+          ? Math.min(18.0, this.ewmaAsrSec * playbackRate * 1.2)
+          : 0;
+
+      let bestTier1: BufferedMseEntry | null = null;
+      let bestTier2: BufferedMseEntry | null = null;
+
+      for (const entry of this.bufferedMseSegments.values()) {
+        if (entry.status !== 'pending' || entry.byteLength === 0) continue;
+        if (entry.failCount >= MAX_MSE_RETRIES_PER_SEGMENT) continue;
+
+        // Keep past segments (>1.0s behind playhead) pending for instant rewind recovery
+        // instead of wasting ASR CPU while playing forward.
+        if (entry.endTimeSec < playhead - 1.0) continue;
+
+        if (entry.endTimeSec > playhead + effectiveLeadSec) {
+          if (!bestTier1 || entry.startTimeSec < bestTier1.startTimeSec) {
+            bestTier1 = entry;
+          }
+        } else if (!bestTier2 || entry.startTimeSec < bestTier2.startTimeSec) {
+          bestTier2 = entry;
+        }
+      }
+
+      const chosen = bestTier1 ?? bestTier2;
+      if (!chosen) break;
+
+      const jobId = `fmp4-${++this.mseJobSeq}-${chosen.segmentId}`;
+      chosen.status = 'in_flight';
+      chosen.inFlightJobId = jobId;
+      chosen.dispatchedAtMs = Date.now();
+      inFlightCount++;
+
+      const fmp4Base64 = uint8ArrayToBase64(chosen.fmp4Bytes);
+      this.callbacks.onFmp4Segment({
+        jobId,
+        segmentKey: chosen.key,
+        segmentId: chosen.segmentId,
+        mimeType: chosen.mimeType,
+        fmp4Base64,
+        startTimeSec: chosen.startTimeSec,
+        durationSec: chosen.durationSec,
+      });
+    }
   }
 
   private setAudioMode(mode: 'mse' | 'stream' | 'none'): void {
@@ -493,29 +800,52 @@ export class AudioCoordinator {
         }
         this.setAudioMode('mse');
 
-        const dedupKey = `${this.videoKey}:${Math.round(msg.startTimeSec * 10)}`;
-        if (this.seenMseKeys.has(dedupKey)) {
-          return;
-        }
-        this.seenMseKeys.add(dedupKey);
-        if (this.seenMseKeys.size > MAX_SEEN_MSE_KEYS) {
-          const oldest = this.seenMseKeys.values().next().value;
-          if (oldest !== undefined) {
-            this.seenMseKeys.delete(oldest);
-          }
-        }
-
         const fmp4Bytes = new Uint8Array(msg.fmp4Buffer);
         if (fmp4Bytes.byteLength === 0) return;
 
-        const fmp4Base64 = uint8ArrayToBase64(fmp4Bytes);
-        this.callbacks.onFmp4Segment({
+        const key = `${this.videoKey}:${Math.round(msg.startTimeSec * 10)}`;
+        const existing = this.bufferedMseSegments.get(key);
+        if (existing) {
+          if (existing.status === 'done' || existing.status === 'in_flight') {
+            return;
+          }
+          // Pending segment re-arrived (e.g. after replay); ensure bytes exist and pump dispatch
+          if (existing.byteLength === 0) {
+            existing.fmp4Bytes = fmp4Bytes;
+            existing.byteLength = fmp4Bytes.byteLength;
+            this.totalLocalMseBytes += fmp4Bytes.byteLength;
+          }
+          this.pumpMseDispatch();
+          return;
+        }
+
+        const startTimeSec = Math.max(0, Number.isFinite(msg.startTimeSec) ? msg.startTimeSec : 0);
+        const durationSec = Math.max(0, Number.isFinite(msg.durationSec) ? msg.durationSec : 0);
+        const effectiveDurationSec = durationSec > 0 ? durationSec : 5.0;
+        const entry: BufferedMseEntry = {
+          key,
           segmentId: msg.segmentId,
           mimeType: msg.mimeType,
-          fmp4Base64,
-          startTimeSec: msg.startTimeSec,
-          durationSec: msg.durationSec,
-        });
+          fmp4Bytes,
+          startTimeSec,
+          durationSec,
+          endTimeSec: startTimeSec + effectiveDurationSec,
+          byteLength: fmp4Bytes.byteLength,
+          status: 'pending',
+          inFlightJobId: null,
+          dispatchedAtMs: 0,
+          failCount: 0,
+        };
+
+        this.bufferedMseSegments.set(key, entry);
+        this.totalLocalMseBytes += entry.byteLength;
+
+        const playhead =
+          this.video && Number.isFinite(this.video.currentTime)
+            ? Math.max(0, this.video.currentTime)
+            : 0;
+        this.evictLocalMseIfNeeded(playhead);
+        this.pumpMseDispatch();
         break;
       }
 

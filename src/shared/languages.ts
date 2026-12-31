@@ -366,7 +366,7 @@ export function detectScriptLanguageHint(text: string): string | null {
   if (kanaCount >= 2 || (kanaCount >= 1 && kanaCount + hanCount >= total * 0.5)) {
     return 'ja';
   }
-  if (hangulCount >= 2 && hangulCount / total >= 0.35) {
+  if (hangulCount >= 3 && hangulCount / total >= 0.35) {
     return 'ko';
   }
   if (hanCount >= 2 && hanCount / total >= 0.45 && kanaCount === 0) {

@@ -1,6 +1,7 @@
 import { normalizeLanguageCode } from '@/shared/languages';
 import { loadSettings, mergeSettings, saveSettings } from '@/shared/settings';
 import type { ActiveTabState, EngineStatus, RuntimeMessage } from '@/shared/types';
+import { extractBilibiliVideoKey } from '@/shared/video-key';
 
 const OFFSCREEN_URL = 'offscreen.html';
 
@@ -101,12 +102,21 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   cancelTabOffscreenJobs(tabId);
 });
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   // Full page reload or cross-page navigation on an existing tab must immediately
   // cancel stale offscreen ASR/translation jobs even if the SW restarted and lost tabRecords.
+  // Skip same-video history.replaceState query-param updates (e.g. Bilibili's ?vd_source=...)
+  // where changeInfo.url is set and resolves to the exact same canonical videoKey.
   if (changeInfo.status === 'loading') {
+    const prev = tabRecords.get(tabId);
+    if (changeInfo.url && prev?.videoKey) {
+      const nextVideoKey = extractBilibiliVideoKey(changeInfo.url);
+      if (nextVideoKey && nextVideoKey === prev.videoKey) {
+        return;
+      }
+    }
     const hadRecord = tabRecords.delete(tabId);
-    if (hadRecord || changeInfo.url) {
+    if (hadRecord || changeInfo.url || isBilibiliVideoUrl(tab?.url)) {
       cancelTabOffscreenJobs(tabId);
     }
   }
@@ -182,6 +192,13 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
     }
 
     case 'AUDIO_DECODE_FAILED_PUSH': {
+      if (typeof message.tabId === 'number') {
+        void forwardToTab(message.tabId, message);
+      }
+      return false;
+    }
+
+    case 'MSE_JOB_SETTLED_PUSH': {
       if (typeof message.tabId === 'number') {
         void forwardToTab(message.tabId, message);
       }
