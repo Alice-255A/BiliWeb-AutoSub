@@ -343,6 +343,7 @@ export class SubtitleUIAdapter {
     btn.addEventListener('click', this.handleActionBtnClick);
     btn.addEventListener('keydown', this.handleActionBtnKeydown);
     btn.addEventListener('mouseenter', this.handleHostMenuPositionSync);
+    btn.addEventListener('mouseleave', this.handleHostMouseLeave);
     btn.addEventListener('focusin', this.handleHostMenuPositionSync);
 
     return btn;
@@ -385,6 +386,7 @@ export class SubtitleUIAdapter {
     this.actionBtn.removeEventListener('click', this.handleActionBtnClick);
     this.actionBtn.removeEventListener('keydown', this.handleActionBtnKeydown);
     this.actionBtn.removeEventListener('mouseenter', this.handleHostMenuPositionSync);
+    this.actionBtn.removeEventListener('mouseleave', this.handleHostMouseLeave);
     this.actionBtn.removeEventListener('focusin', this.handleHostMenuPositionSync);
     if (this.actionBtn.parentElement) {
       this.actionBtn.parentElement.removeChild(this.actionBtn);
@@ -463,12 +465,41 @@ export class SubtitleUIAdapter {
       return;
     }
     event.stopPropagation();
-    this.actionBtn?.classList.toggle('bili-autosub-menu-open');
-    this.clampMenuWithinPlayer();
+    if (!this.actionBtn) return;
+    const isOpen = this.actionBtn.classList.contains('bili-autosub-menu-open');
+    if (isOpen) {
+      this.closeMenu(true);
+    } else {
+      this.actionBtn.classList.remove('bili-autosub-menu-dismissed');
+      this.actionBtn.classList.add('bili-autosub-menu-open');
+      this.clampMenuWithinPlayer();
+    }
+  };
+
+  private closeMenu(dismissHover = false): void {
+    if (!this.actionBtn) return;
+    this.actionBtn.classList.remove('bili-autosub-menu-open');
+    if (dismissHover) {
+      this.actionBtn.classList.add('bili-autosub-menu-dismissed');
+    }
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (active instanceof HTMLElement && this.actionBtn.contains(active)) {
+      active.blur();
+    }
+  }
+
+  private readonly handleHostMouseLeave = (): void => {
+    this.actionBtn?.classList.remove('bili-autosub-menu-dismissed');
   };
 
   private readonly handleHostMenuPositionSync = (): void => {
     this.clampMenuWithinPlayer();
+  };
+
+  private readonly handleViewportResize = (): void => {
+    if (this.actionBtn?.classList.contains('bili-autosub-menu-open')) {
+      this.clampMenuWithinPlayer(false);
+    }
   };
 
   /**
@@ -491,7 +522,7 @@ export class SubtitleUIAdapter {
     const btnRect = this.actionBtn.getBoundingClientRect();
     if (menuContent && containerRect.height > 0 && btnRect.top > containerRect.top) {
       const availableAbove = Math.floor(btnRect.top - containerRect.top - 22);
-      if (availableAbove >= 160) {
+      if (availableAbove >= 60) {
         menuContent.style.maxHeight = `${Math.min(440, availableAbove)}px`;
       }
     }
@@ -522,6 +553,12 @@ export class SubtitleUIAdapter {
   }
 
   private readonly handleActionBtnKeydown = (event: KeyboardEvent): void => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      this.closeMenu(true);
+      return;
+    }
     const target = event.target;
     if (target instanceof Element && target.closest('.bili-autosub-panel')) {
       return;
@@ -529,20 +566,25 @@ export class SubtitleUIAdapter {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       event.stopPropagation();
-      this.actionBtn?.classList.toggle('bili-autosub-menu-open');
-      this.clampMenuWithinPlayer();
-    } else if (event.key === 'Escape') {
-      this.actionBtn?.classList.remove('bili-autosub-menu-open');
+      if (this.actionBtn?.classList.contains('bili-autosub-menu-open')) {
+        this.closeMenu(true);
+      } else {
+        this.actionBtn?.classList.remove('bili-autosub-menu-dismissed');
+        this.actionBtn?.classList.add('bili-autosub-menu-open');
+        this.clampMenuWithinPlayer();
+      }
     }
   };
 
   private readonly handleDocumentOutsideClick = (event: MouseEvent): void => {
-    if (!this.actionBtn || !this.actionBtn.classList.contains('bili-autosub-menu-open')) {
-      return;
-    }
+    if (!this.actionBtn) return;
+    const isOpen =
+      this.actionBtn.classList.contains('bili-autosub-menu-open') ||
+      this.actionBtn.classList.contains('bili-autosub-menu-dismissed');
+    if (!isOpen) return;
     const target = event.target;
     if (target instanceof Node && !this.actionBtn.contains(target)) {
-      this.actionBtn.classList.remove('bili-autosub-menu-open');
+      this.closeMenu(false);
     }
   };
 
@@ -551,11 +593,21 @@ export class SubtitleUIAdapter {
       document.removeEventListener('click', this.handleDocumentOutsideClick);
       document.addEventListener('click', this.handleDocumentOutsideClick);
     }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('resize', this.handleViewportResize);
+      window.addEventListener('resize', this.handleViewportResize);
+      document.removeEventListener('fullscreenchange', this.handleViewportResize);
+      document.addEventListener('fullscreenchange', this.handleViewportResize);
+    }
   }
 
   private removeDocumentOutsideClickListener(): void {
     if (typeof document !== 'undefined') {
       document.removeEventListener('click', this.handleDocumentOutsideClick);
+      document.removeEventListener('fullscreenchange', this.handleViewportResize);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('resize', this.handleViewportResize);
     }
   }
 
@@ -584,6 +636,11 @@ export class SubtitleUIAdapter {
     if (!settings.enabled) {
       badge.textContent = '未开启';
       badge.classList.add('is-idle');
+      if (status.errorMessage) {
+        meta.textContent = status.errorMessage;
+        meta.className = 'bili-autosub-status-meta is-error';
+        meta.hidden = false;
+      }
       return;
     }
 
@@ -705,6 +762,10 @@ export class SubtitleUIAdapter {
 
     // Stop propagation on interaction events so Bilibili player never pauses/toggles/closes unexpectedly
     const stopProp = (event: Event) => {
+      // Allow Escape to bubble up to handleActionBtnKeydown so users can dismiss the menu from inside the panel
+      if (event instanceof KeyboardEvent && event.key === 'Escape') {
+        return;
+      }
       event.stopPropagation();
     };
     for (const evtName of [

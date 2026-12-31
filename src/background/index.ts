@@ -1,5 +1,5 @@
 import { normalizeLanguageCode } from '@/shared/languages';
-import { loadSettings, saveSettings } from '@/shared/settings';
+import { loadSettings, mergeSettings, saveSettings } from '@/shared/settings';
 import type { ActiveTabState, EngineStatus, RuntimeMessage } from '@/shared/types';
 
 const OFFSCREEN_URL = 'offscreen.html';
@@ -17,7 +17,7 @@ let creatingOffscreen: Promise<void> | null = null;
 
 function isBilibiliVideoUrl(url?: string): boolean {
   if (!url) return false;
-  return /^https:\/\/www\.bilibili\.com\/(video|bangumi\/play|list|cheese\/play)\//.test(
+  return /^https:\/\/www\.bilibili\.com\/(video|s\/video|bangumi\/play|list|medialist\/play|cheese\/play|festival)\//.test(
     url
   );
 }
@@ -80,8 +80,7 @@ async function forwardToTab(tabId: number | undefined, message: RuntimeMessage):
   }
 }
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  tabRecords.delete(tabId);
+function cancelTabOffscreenJobs(tabId: number): void {
   hasOffscreenDocument()
     .then((exists) => {
       if (exists) {
@@ -95,6 +94,20 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       }
     })
     .catch(() => {});
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  tabRecords.delete(tabId);
+  cancelTabOffscreenJobs(tabId);
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  // Full page reload or cross-page navigation on an existing tab must immediately
+  // cancel stale offscreen ASR/translation jobs so they never choke or pollute the next page.
+  if (changeInfo.status === 'loading' && tabRecords.has(tabId)) {
+    tabRecords.delete(tabId);
+    cancelTabOffscreenJobs(tabId);
+  }
 });
 
 chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendResponse) => {
@@ -148,9 +161,24 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
       if (typeof message.tabId === 'number') {
         const prev = tabRecords.get(message.tabId);
         if (prev) {
-          prev.status = message.status;
+          if (message.videoKey && prev.videoKey && message.videoKey !== prev.videoKey) {
+            return false;
+          }
+          prev.status = {
+            ...prev.status,
+            ...message.status,
+          };
           prev.updatedAt = Date.now();
+          // Only forward to tracked Bilibili content tabs (extension pages like Options/Popup
+          // already receive chrome.runtime.sendMessage directly without duplicate delivery).
+          void forwardToTab(message.tabId, message);
         }
+      }
+      return false;
+    }
+
+    case 'AUDIO_DECODE_FAILED_PUSH': {
+      if (typeof message.tabId === 'number' && tabRecords.has(message.tabId)) {
         void forwardToTab(message.tabId, message);
       }
       return false;
@@ -276,7 +304,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
             phase: 'error',
             errorMessage: err instanceof Error ? err.message : String(err),
           },
-          settings: undefined,
+          settings: mergeSettings(),
         })
       );
       return true;

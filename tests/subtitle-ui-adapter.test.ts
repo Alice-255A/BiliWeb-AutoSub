@@ -168,6 +168,9 @@ describe('extractBilibiliVideoKey & BilibiliObserver', () => {
       extractBilibiliVideoKey('https://www.bilibili.com/video/BV1xx411c7mD/?spm_id_from=333')
     ).toBe('video:BV1xx411c7mD:p1');
     expect(
+      extractBilibiliVideoKey('https://www.bilibili.com/s/video/BV1xx411c7mD/?vd_source=abc')
+    ).toBe('video:BV1xx411c7mD:p1');
+    expect(
       extractBilibiliVideoKey('https://www.bilibili.com/video/BV1xx411c7mD?p=3&t=42')
     ).toBe('video:BV1xx411c7mD:p3');
     expect(
@@ -179,6 +182,9 @@ describe('extractBilibiliVideoKey & BilibiliObserver', () => {
     expect(
       extractBilibiliVideoKey('https://www.bilibili.com/list/watchlater?bvid=BV1abc123&p=2')
     ).toBe('list:BV1abc123:p2');
+    expect(
+      extractBilibiliVideoKey('https://www.bilibili.com/medialist/play/ml123?bvid=BV1ml999')
+    ).toBe('list:BV1ml999:p1');
     expect(
       extractBilibiliVideoKey('https://www.bilibili.com/cheese/play/ep777')
     ).toBe('cheese:ep777');
@@ -667,6 +673,50 @@ describe('SubtitleUIAdapter', () => {
     actionBtn.click();
     // 400 - 8 (margin) - 442 = -50px shift left to keep menu completely inside player
     expect(menu.style.getPropertyValue('--bili-autosub-menu-shift-x')).toBe('-50px');
+  });
+
+  it('closes menu cleanly on second click and Escape even when focus is inside the panel, and surfaces idle errors', () => {
+    const dom = buildMockBilibiliPlayer({
+      nativeMode: 'absent',
+      videoKey: 'video:BV1esc:p1',
+    });
+    adapter.mount(dom.refs, baseSettings, idleStatus, 'zh-CN');
+
+    const actionBtn = dom.controlBarRight.querySelector<HTMLElement>('.bili-autosub-btn')!;
+    const modeBtn = actionBtn.querySelector<HTMLButtonElement>(
+      '[data-autosub-role="display-mode"]'
+    )!;
+    const metaEl = actionBtn.querySelector<HTMLElement>('[data-autosub-role="status-meta"]')!;
+
+    // Open menu
+    actionBtn.click();
+    expect(actionBtn.classList.contains('bili-autosub-menu-open')).toBe(true);
+
+    // Focus inside panel, then press Escape -> bubbles up and closes + dismisses hover
+    modeBtn.focus();
+    modeBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(actionBtn.classList.contains('bili-autosub-menu-open')).toBe(false);
+    expect(actionBtn.classList.contains('bili-autosub-menu-dismissed')).toBe(true);
+
+    // Mouseleave clears hover-dismiss guard
+    actionBtn.dispatchEvent(new Event('mouseleave'));
+    expect(actionBtn.classList.contains('bili-autosub-menu-dismissed')).toBe(false);
+
+    // Second click on button closes menu and dismisses hover
+    actionBtn.click();
+    expect(actionBtn.classList.contains('bili-autosub-menu-open')).toBe(true);
+    actionBtn.click();
+    expect(actionBtn.classList.contains('bili-autosub-menu-open')).toBe(false);
+    expect(actionBtn.classList.contains('bili-autosub-menu-dismissed')).toBe(true);
+
+    // Idle error message (e.g. export SRT with 0 cues) must be visible in status meta
+    adapter.update(
+      baseSettings,
+      { phase: 'idle', errorMessage: '暂无可导出的本地识别字幕' },
+      'zh-CN'
+    );
+    expect(metaEl.hidden).toBe(false);
+    expect(metaEl.textContent).toBe('暂无可导出的本地识别字幕');
   });
 
   it('repositions standalone AI button before volume control when Bilibili appends volume after initial mount', () => {

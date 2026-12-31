@@ -264,6 +264,49 @@ describe('TimelineStore', () => {
       'ja-1',
       'zh-1',
     ]);
+
+    // Switching explicit engine preference requires retranslating cues translated by another engine
+    expect(
+      store.getCuesNeedingTranslation('zh-Hans', 'local-nllb').map((c) => c.id)
+    ).toEqual(['ja-1', 'en-1']);
+    expect(
+      store.getCuesNeedingTranslation('zh-Hans', 'chrome-builtin').map((c) => c.id)
+    ).toEqual(['en-1']);
+
+    // Stale translation update for previous target language must NOT overwrite newer targetLang
+    store.applyTranslations(
+      [
+        {
+          id: 'ja-1',
+          translatedText: 'STALE ENGLISH',
+          targetLang: 'en',
+          engine: 'local-nllb',
+        },
+      ],
+      'zh-Hans'
+    );
+    expect(store.getAllCues().find((c) => c.id === 'ja-1')?.translatedText).toBe('你好世界');
+  });
+
+  it('preserves distinct consecutive identical short utterances with zero overlap', () => {
+    const store = new TimelineStore('video:BV1short:p1');
+    store.upsertCues([
+      makeCue({
+        id: 'ok-1',
+        videoKey: 'video:BV1short:p1',
+        startTime: 1.0,
+        endTime: 1.5,
+        originalText: 'Yes.',
+      }),
+      makeCue({
+        id: 'ok-2',
+        videoKey: 'video:BV1short:p1',
+        startTime: 2.0,
+        endTime: 2.5,
+        originalText: 'Yes.',
+      }),
+    ]);
+    expect(store.getAllCues().map((c) => c.id)).toEqual(['ok-1', 'ok-2']);
   });
 
   it('exports valid SRT for bilingual, translated, and original display modes', () => {

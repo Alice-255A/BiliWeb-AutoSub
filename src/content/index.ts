@@ -46,11 +46,14 @@ class BiliAutoSubController {
   private boundVideo: HTMLVideoElement | null = null;
   private videoKey = '';
   private sessionActive = false;
+  private autoStartedSession = false;
   private pausedByNative = false;
   private userDisabledVideos = new Set<string>();
+  private autoStartTimer: ReturnType<typeof setTimeout> | null = null;
   private jobSeq = 0;
   private rafId: number | null = null;
   private offscreenReady = false;
+  private lastPlayheadPushMs = 0;
 
   private readonly timeline = new TimelineStore();
   private readonly overlay = new SubtitleOverlay();
@@ -140,6 +143,21 @@ class BiliAutoSubController {
     });
 
     this.observer.start();
+    window.addEventListener('pagehide', this.handlePageHide);
+  }
+
+  private readonly handlePageHide = (): void => {
+    this.clearAutoStartTimer();
+    if (this.videoKey) {
+      this.cancelOffscreenJobs(this.videoKey);
+    }
+  };
+
+  private clearAutoStartTimer(): void {
+    if (this.autoStartTimer !== null) {
+      clearTimeout(this.autoStartTimer);
+      this.autoStartTimer = null;
+    }
   }
 
   private async fetchBrowserLanguage(): Promise<void> {
@@ -190,11 +208,15 @@ class BiliAutoSubController {
 
     // Sync enabled toggle changes coming from Popup / Options / Subtitle menu
     if (prev.enabled !== next.enabled) {
+      this.clearAutoStartTimer();
       if (next.enabled) {
         this.pausedByNative = false;
+        this.autoStartedSession = false;
         this.userDisabledVideos.delete(this.videoKey);
+        this.uiAdapter.deactivateNativeSubtitleIfActive();
         await this.activateSession();
       } else {
+        this.autoStartedSession = false;
         this.userDisabledVideos.add(this.videoKey);
         await this.deactivateSession('idle');
       }
@@ -205,19 +227,41 @@ class BiliAutoSubController {
       await this.audioCoordinator.setActive(true, next.audioCaptureMode);
     }
 
-    // If model, backend, precision, or source language changed while running, cancel pending queue and replay buffered MSE audio
+    // Live toggle of autoStartWhenNoNativeSubtitle on an already-open video
+    if (!prev.autoStartWhenNoNativeSubtitle && next.autoStartWhenNoNativeSubtitle) {
+      this.scheduleAutoStartCheck();
+    } else if (
+      prev.autoStartWhenNoNativeSubtitle &&
+      !next.autoStartWhenNoNativeSubtitle &&
+      this.autoStartedSession &&
+      !next.enabled
+    ) {
+      this.clearAutoStartTimer();
+      this.autoStartedSession = false;
+      await this.deactivateSession('idle');
+    }
+
+    // Cancel pending translation jobs when translation is switched OFF
+    if (prev.translationEnabled && !next.translationEnabled && this.videoKey) {
+      this.cancelTranslationJobs(this.videoKey);
+    }
+
+    // If model, backend, precision, mirror host, or source language changed while running,
+    // cancel pending queue and replay buffered MSE audio (or stay running in stream mode).
     if (
       this.sessionActive &&
       (prev.asrModelId !== next.asrModelId ||
         prev.asrBackend !== next.asrBackend ||
         prev.asrPrecision !== next.asrPrecision ||
+        prev.modelHost !== next.modelHost ||
+        prev.customModelHostUrl !== next.customModelHostUrl ||
         prev.sourceLanguage !== next.sourceLanguage)
     ) {
       this.cancelOffscreenJobs(this.videoKey);
       this.timeline.reset(this.videoKey);
       this.overlay.renderCues([], next);
       this.updateStatus({
-        phase: 'loading',
+        phase: next.audioCaptureMode === 'stream' ? 'running' : 'loading',
         backend: undefined,
         asrDtypeLabel: undefined,
         asrModelId: next.asrModelId,
@@ -231,32 +275,47 @@ class BiliAutoSubController {
     // Retroactively translate existing timeline cues when translation settings change
     const prevTarget = resolveTargetLanguage(prev.targetLanguage, this.browserLanguage);
     const nextTarget = resolveTargetLanguage(next.targetLanguage, this.browserLanguage);
-    if (
-      next.translationEnabled &&
-      (!prev.translationEnabled ||
-        prevTarget !== nextTarget ||
-        prev.translationEngine !== next.translationEngine)
-    ) {
+    const targetOrEngineChanged =
+      prevTarget !== nextTarget || prev.translationEngine !== next.translationEngine;
+    if (next.translationEnabled && (!prev.translationEnabled || targetOrEngineChanged)) {
+      if (targetOrEngineChanged && this.videoKey) {
+        this.cancelTranslationJobs(this.videoKey);
+      }
       void this.retranslateExistingCues(nextTarget);
     }
 
     this.updateStatus({
       effectiveTargetLanguage: nextTarget,
-      translationDownloadNeeded: next.translationEnabled
-        ? this.status.translationDownloadNeeded
-        : null,
+      translationDownloadNeeded:
+        next.translationEnabled && next.translationEngine !== 'local-nllb'
+          ? this.status.translationDownloadNeeded
+          : null,
     });
 
     this.syncUiAndOverlay();
   }
 
   private async handleUserToggleEnabled(enabled: boolean): Promise<void> {
+    this.clearAutoStartTimer();
     if (enabled) {
       this.pausedByNative = false;
+      this.autoStartedSession = false;
       this.userDisabledVideos.delete(this.videoKey);
       this.uiAdapter.deactivateNativeSubtitleIfActive();
+      // If settings.enabled was already true (e.g. paused by native subtitle),
+      // saveSettings({ enabled: true }) won't trigger a prev!==next transition, so activate directly!
+      if (this.settings.enabled && !this.sessionActive) {
+        await this.activateSession();
+        return;
+      }
     } else {
       this.userDisabledVideos.add(this.videoKey);
+      // If session was auto-started while settings.enabled was already false, deactivate directly!
+      if (!this.settings.enabled && this.sessionActive) {
+        this.autoStartedSession = false;
+        await this.deactivateSession('idle');
+        return;
+      }
     }
     await this.patchSettings({ enabled });
   }
@@ -291,16 +350,40 @@ class BiliAutoSubController {
       this.audioCoordinator.attachVideo(refs.video, refs.videoKey);
     }
 
+    // If native subtitles loaded lazily after an auto-start session began, yield cleanly.
+    if (
+      refs.hasNativeSubtitle &&
+      this.autoStartedSession &&
+      !this.settings.enabled &&
+      this.sessionActive
+    ) {
+      this.clearAutoStartTimer();
+      this.autoStartedSession = false;
+      void this.deactivateSession('idle');
+      return;
+    }
+
     // Auto-start decision: either user enabled globally, or autoStartWhenNoNativeSubtitle applies
-    const shouldAutoRun =
+    // (debounced 1500ms so Bilibili's async native subtitle metadata finishes loading first).
+    if (
       !this.pausedByNative &&
       !this.userDisabledVideos.has(refs.videoKey) &&
-      !this.uiAdapter.isNativeSubtitleActive() &&
-      (this.settings.enabled ||
-        (this.settings.autoStartWhenNoNativeSubtitle && !refs.hasNativeSubtitle));
-
-    if (shouldAutoRun && !this.sessionActive) {
-      void this.activateSession();
+      !this.uiAdapter.isNativeSubtitleActive()
+    ) {
+      if (this.settings.enabled && !this.sessionActive) {
+        this.clearAutoStartTimer();
+        this.autoStartedSession = false;
+        void this.activateSession();
+      } else if (
+        !this.settings.enabled &&
+        this.settings.autoStartWhenNoNativeSubtitle &&
+        !refs.hasNativeSubtitle &&
+        !this.sessionActive
+      ) {
+        this.scheduleAutoStartCheck();
+      } else {
+        this.syncUiAndOverlay();
+      }
     } else {
       this.syncUiAndOverlay();
     }
@@ -308,13 +391,37 @@ class BiliAutoSubController {
     this.sendHeartbeat();
   }
 
+  private scheduleAutoStartCheck(): void {
+    if (this.autoStartTimer !== null || !this.refs) return;
+    const expectedKey = this.refs.videoKey;
+    this.autoStartTimer = setTimeout(() => {
+      this.autoStartTimer = null;
+      if (!this.refs || this.refs.videoKey !== expectedKey) return;
+      if (
+        this.sessionActive ||
+        this.settings.enabled ||
+        !this.settings.autoStartWhenNoNativeSubtitle ||
+        this.pausedByNative ||
+        this.userDisabledVideos.has(expectedKey) ||
+        this.refs.hasNativeSubtitle ||
+        this.uiAdapter.isNativeSubtitleActive()
+      ) {
+        return;
+      }
+      this.autoStartedSession = true;
+      void this.activateSession();
+    }, 1500);
+  }
+
   private handleVideoChanged(
     newVideoKey: string,
     _refs: BilibiliPlayerRefs | null
   ): void {
+    this.clearAutoStartTimer();
     const oldVideoKey = this.videoKey;
     this.videoKey = newVideoKey;
     this.pausedByNative = false;
+    this.autoStartedSession = false;
 
     if (oldVideoKey) {
       this.cancelOffscreenJobs(oldVideoKey);
@@ -415,11 +522,36 @@ class BiliAutoSubController {
 
   private readonly handleVideoTimeUpdate = (): void => {
     this.renderCurrentTimeCues();
+    if (this.sessionActive && this.boundVideo && this.videoKey && this.offscreenReady) {
+      const now = Date.now();
+      if (now - this.lastPlayheadPushMs >= 2000) {
+        this.lastPlayheadPushMs = now;
+        chrome.runtime
+          .sendMessage({
+            type: 'UPDATE_PLAYHEAD',
+            target: 'offscreen',
+            videoKey: this.videoKey,
+            currentTimeSec: this.boundVideo.currentTime,
+          } satisfies RuntimeMessage)
+          .catch(() => {});
+      }
+    }
   };
 
   private readonly handleVideoSeeked = (): void => {
     if (!this.boundVideo) return;
-    this.audioCoordinator.handleSeek(this.boundVideo.currentTime);
+    const targetSec = this.boundVideo.currentTime;
+    this.audioCoordinator.handleSeek(targetSec);
+    if (this.sessionActive && this.videoKey && this.offscreenReady) {
+      chrome.runtime
+        .sendMessage({
+          type: 'SEEK_VIDEO_JOBS',
+          target: 'offscreen',
+          videoKey: this.videoKey,
+          currentTimeSec: targetSec,
+        } satisfies RuntimeMessage)
+        .catch(() => {});
+    }
     this.renderCurrentTimeCues();
   };
 
@@ -482,6 +614,7 @@ class BiliAutoSubController {
         fmp4Base64: seg.fmp4Base64,
         startTimeSec: seg.startTimeSec,
         durationSec: seg.durationSec,
+        playheadSec: this.boundVideo?.currentTime,
         settings: this.settings,
         browserLanguage: this.browserLanguage,
       } satisfies RuntimeMessage)
@@ -529,7 +662,10 @@ class BiliAutoSubController {
 
   private async retranslateExistingCues(targetLang: string): Promise<void> {
     if (!this.videoKey || !this.settings.translationEnabled) return;
-    const pending = this.timeline.getCuesNeedingTranslation(targetLang);
+    const pending = this.timeline.getCuesNeedingTranslation(
+      targetLang,
+      this.settings.translationEngine
+    );
     if (pending.length === 0) return;
 
     const ok = await this.ensureOffscreen();
@@ -557,6 +693,17 @@ class BiliAutoSubController {
     chrome.runtime
       .sendMessage({
         type: 'CANCEL_VIDEO_JOBS',
+        target: 'offscreen',
+        videoKey,
+      } satisfies RuntimeMessage)
+      .catch(() => {});
+  }
+
+  private cancelTranslationJobs(videoKey?: string): void {
+    if (!this.offscreenReady) return;
+    chrome.runtime
+      .sendMessage({
+        type: 'CANCEL_TRANSLATION_JOBS',
         target: 'offscreen',
         videoKey,
       } satisfies RuntimeMessage)
@@ -612,11 +759,29 @@ class BiliAutoSubController {
 
     switch (message.type) {
       case 'ENGINE_STATUS_PUSH': {
+        if (message.videoKey && this.videoKey && message.videoKey !== this.videoKey) {
+          return false;
+        }
         if (!this.sessionActive && message.status.phase !== 'downloading') {
           return false;
         }
         // Background SW already recorded this push; update local UI without echoing a heartbeat back
         this.updateStatus(message.status, false);
+        return false;
+      }
+
+      case 'AUDIO_DECODE_FAILED_PUSH': {
+        if (message.videoKey !== this.videoKey || !this.sessionActive) {
+          return false;
+        }
+        void this.audioCoordinator.handleMseDecodeFailure().then((downgraded) => {
+          if (!downgraded) {
+            this.updateStatus({
+              phase: 'error',
+              errorMessage: `音频解码失败 (${message.mimeType || 'unknown'}): ${message.error}`,
+            });
+          }
+        });
         return false;
       }
 
@@ -629,8 +794,11 @@ class BiliAutoSubController {
         );
         this.updateStatus({
           phase: this.sessionActive ? 'running' : this.status.phase,
-          detectedLanguage: message.detectedLanguage || this.status.detectedLanguage,
+          ...(message.detectedLanguage && message.detectedLanguage !== 'unknown'
+            ? { detectedLanguage: message.detectedLanguage }
+            : {}),
           bufferedUntilSec,
+          errorMessage: undefined,
         });
         this.renderCurrentTimeCues();
         return false;
@@ -638,7 +806,11 @@ class BiliAutoSubController {
 
       case 'TRANSLATED_CUES_PUSH': {
         if (message.videoKey !== this.videoKey) return false;
-        this.timeline.applyTranslations(message.translations);
+        const currentTarget = resolveTargetLanguage(
+          this.settings.targetLanguage,
+          this.browserLanguage
+        );
+        this.timeline.applyTranslations(message.translations, currentTarget);
         this.renderCurrentTimeCues();
         return false;
       }

@@ -11,6 +11,7 @@ import {
   type ContentToMainMessage,
   type MainToContentMessage,
 } from '@/shared/types';
+import { extractBilibiliVideoKey } from '@/shared/video-key';
 
 type ChromeAvailability =
   | 'available'
@@ -84,14 +85,17 @@ interface AudioBufferState {
   mimeType: string;
   createdAt: number;
   pendingFtyp: Uint8Array | null;
+  pendingMedia: Uint8Array | null;
   initSegment: Uint8Array | null;
   initInfo: InitSegmentInfo | null;
   ringBuffer: BufferedSegment[];
   totalBufferedBytes: number;
   seq: number;
+  lastEndTimeSec: number;
 }
 
-const MAX_RING_BUFFER_BYTES = 12 * 1024 * 1024; // 12 MB cap when capture is inactive
+const MAX_RING_BUFFER_BYTES = 12 * 1024 * 1024; // 12 MB cap per buffer
+const MAX_PENDING_MEDIA_BYTES = 4 * 1024 * 1024; // 4 MB safety cap for split moof+mdat
 const MAX_TRACKED_STATES = 6;
 
 function normalizeAvailability(raw?: string): ChromeAvailability {
@@ -254,12 +258,38 @@ function initMainHook(): void {
       if (maxAgeMs > 0 && now - state.createdAt < maxAgeMs) {
         continue;
       }
+      state.pendingMedia = null;
       state.ringBuffer.length = 0;
       state.totalBufferedBytes = 0;
+      state.lastEndTimeSec = 0;
     }
   }
 
-  function processAudioChunk(state: AudioBufferState, bytes: Uint8Array): void {
+  function processAudioChunk(
+    state: AudioBufferState,
+    rawBytes: Uint8Array,
+    timestampOffsetSec = 0
+  ): void {
+    // Reassemble split moof/mdat appends when previous chunk lacked a complete mdat
+    let bytes = rawBytes;
+    if (state.pendingMedia) {
+      const merged = combineInitAndMedia(state.pendingMedia, rawBytes);
+      const mergedInfo = inspectMp4Chunk(merged);
+      if (mergedInfo.kind === 'init' || mergedInfo.kind === 'combined') {
+        state.pendingMedia = null;
+        bytes = rawBytes;
+      } else if (merged.byteLength > MAX_PENDING_MEDIA_BYTES) {
+        state.pendingMedia = null;
+        return;
+      } else if (mergedInfo.boxes.includes('moof') && mergedInfo.boxes.includes('mdat')) {
+        state.pendingMedia = null;
+        bytes = merged;
+      } else {
+        state.pendingMedia = merged;
+        return;
+      }
+    }
+
     const info = inspectMp4Chunk(bytes);
 
     if (info.kind === 'init') {
@@ -267,6 +297,7 @@ function initMainHook(): void {
         ? combineInitAndMedia(state.pendingFtyp, bytes)
         : bytes;
       state.pendingFtyp = null;
+      state.pendingMedia = null;
       state.initSegment = initBytes;
       state.initInfo = parseInitSegment(initBytes);
       return;
@@ -277,6 +308,12 @@ function initMainHook(): void {
       if (info.boxes.includes('ftyp')) {
         state.pendingFtyp = bytes;
       }
+      return;
+    }
+
+    // Defer media chunk if moof arrived without its paired mdat yet
+    if (info.kind === 'media' && !info.boxes.includes('mdat')) {
+      state.pendingMedia = bytes;
       return;
     }
 
@@ -305,9 +342,17 @@ function initMainHook(): void {
     }
 
     const mediaInfo = parseMediaSegment(bytes, state.initInfo);
-    const startTimeSec = mediaInfo?.startTimeSec ?? 0;
+    const hasExplicitTfdt = Boolean(mediaInfo && mediaInfo.baseMediaDecodeTime > 0);
+    const rawStartSec = hasExplicitTfdt
+      ? mediaInfo!.startTimeSec
+      : state.seq === 0
+        ? mediaInfo?.startTimeSec ?? 0
+        : state.lastEndTimeSec;
+    const offset = Number.isFinite(timestampOffsetSec) ? timestampOffsetSec : 0;
+    const startTimeSec = Math.max(0, rawStartSec + offset);
     const durationSec = mediaInfo?.durationSec ?? 0;
     const timescale = state.initInfo?.timescale ?? 48000;
+    state.lastEndTimeSec = startTimeSec + Math.max(0, durationSec);
 
     state.seq += 1;
     const seg: BufferedSegment = {
@@ -320,20 +365,22 @@ function initMainHook(): void {
       byteLength: standaloneBytes.byteLength,
     };
 
-    // Always retain bounded ring buffer copy so late-enable or model switching can replay immediately
+    // Always retain bounded ring buffer copy so late-enable, seek, or model switching can replay immediately
     enqueueRingSegment(state, seg);
     if (captureActive) {
       emitAudioSegment(seg);
     }
   }
 
-  // Hook history.pushState / replaceState so SPA video switches notify content-ui immediately
-  // and evict old video MSE buffers BEFORE the new video appends its audio SourceBuffer.
-  let lastKnownHref = location.href;
-  const notifyIfHrefChanged = (): void => {
+  // Hook history.pushState / replaceState + popstate so SPA video switches notify content-ui immediately
+  // and evict old video MSE buffers ONLY when the canonical videoKey actually changes
+  // (preventing Bilibili's query-param cleanup replaceState from wiping segment 0!).
+  let lastKnownVideoKey = extractBilibiliVideoKey(location.href);
+  const notifyIfVideoKeyChanged = (): void => {
     const nextHref = location.href;
-    if (nextHref === lastKnownHref) return;
-    lastKnownHref = nextHref;
+    const nextVideoKey = extractBilibiliVideoKey(nextHref);
+    if (nextVideoKey === lastKnownVideoKey) return;
+    lastKnownVideoKey = nextVideoKey;
     clearStaleRingBuffers(0);
     postToContent({
       source: BILI_AUTOSUB_BRIDGE_SOURCE,
@@ -353,7 +400,7 @@ function initMainHook(): void {
       ): void {
         origPushState.apply(this, args);
         try {
-          notifyIfHrefChanged();
+          notifyIfVideoKeyChanged();
         } catch {
           // Never interfere with Bilibili SPA routing
         }
@@ -366,13 +413,20 @@ function initMainHook(): void {
       ): void {
         origReplaceState.apply(this, args);
         try {
-          notifyIfHrefChanged();
+          notifyIfVideoKeyChanged();
         } catch {
           // Never interfere with Bilibili SPA routing
         }
       };
     }
   }
+  window.addEventListener('popstate', () => {
+    try {
+      notifyIfVideoKeyChanged();
+    } catch {
+      // Ignore
+    }
+  });
 
   // Hook MediaSource.prototype.addSourceBuffer and SourceBuffer.prototype.appendBuffer
   if (
@@ -399,11 +453,13 @@ function initMainHook(): void {
             mimeType,
             createdAt: Date.now(),
             pendingFtyp: null,
+            pendingMedia: null,
             initSegment: null,
             initInfo: null,
             ringBuffer: [],
             totalBufferedBytes: 0,
             seq: 0,
+            lastEndTimeSec: 0,
           };
           bufferStates.set(sb, state);
           registerState(state);
@@ -444,7 +500,7 @@ function initMainHook(): void {
       } finally {
         if (appendSucceeded && state && cloned && cloned.byteLength > 0) {
           try {
-            processAudioChunk(state, cloned);
+            processAudioChunk(state, cloned, this.timestampOffset || 0);
           } catch {
             // Never interfere with Bilibili video playback
           }

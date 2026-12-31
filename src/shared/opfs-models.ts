@@ -109,6 +109,32 @@ async function measureDirectory(
   return { fileCount, totalBytes, hasWeights };
 }
 
+export async function clearLocalModelDir(modelId: string): Promise<void> {
+  const root = await getModelsRootDir(false);
+  if (!root) return;
+  try {
+    await root.removeEntry(sanitizeModelDirName(modelId), { recursive: true });
+  } catch {
+    // Ignore if absent
+  }
+}
+
+export async function saveLocalModelFile(
+  modelId: string,
+  relativePath: string,
+  data: ArrayBuffer
+): Promise<number> {
+  const root = await getModelsRootDir(true);
+  if (!root) {
+    throw new Error('当前浏览器环境不支持 OPFS 本地文件存储');
+  }
+  const modelDir = await root.getDirectoryHandle(sanitizeModelDirName(modelId), {
+    create: true,
+  });
+  await writeNestedFile(modelDir, relativePath, data);
+  return data.byteLength;
+}
+
 export async function saveLocalModelFiles(
   modelId: string,
   files: Array<{ relativePath: string; data: ArrayBuffer }>
@@ -117,6 +143,7 @@ export async function saveLocalModelFiles(
   if (!root) {
     throw new Error('当前浏览器环境不支持 OPFS 本地文件存储');
   }
+  await clearLocalModelDir(modelId);
   const modelDir = await root.getDirectoryHandle(sanitizeModelDirName(modelId), {
     create: true,
   });

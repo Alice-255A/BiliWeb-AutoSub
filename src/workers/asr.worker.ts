@@ -12,6 +12,7 @@ import {
 import { cleanRecognizedText, isLikelyHallucination } from '@/audio/resampler-vad';
 import { resolveAsrDtypePlan } from '@/shared/asr-precision';
 import {
+  getLanguageEntry,
   normalizeLanguageCode,
   stabilizeDetectedLanguage,
   toWhisperLanguageName,
@@ -360,6 +361,7 @@ async function probeWebGpuCapabilities(): Promise<WebGpuCapabilities> {
 function createProgressEmitter(requestId: string | undefined, modelId: string) {
   const fileTotals = new Map<string, { loaded: number; total: number }>();
   let lastPercent = -1;
+  let lastTotalBytes = 0;
   let lastStatus = '';
   let lastEmitAt = 0;
 
@@ -395,31 +397,38 @@ function createProgressEmitter(requestId: string | undefined, modelId: string) {
       }
     }
 
-    let progress = lastPercent >= 0 ? lastPercent : 0;
-    if (status === 'progress_total' && 'progress' in info && typeof info.progress === 'number') {
-      progress = Math.max(0, Math.min(100, Math.round(info.progress)));
-    } else {
-      let sumLoaded = 0;
-      let sumTotal = 0;
-      for (const entry of fileTotals.values()) {
-        if (entry.total > 0) {
-          sumLoaded += Math.min(entry.loaded, entry.total);
-          sumTotal += entry.total;
-        }
-      }
-      if (sumTotal > 0) {
-        progress = Math.max(0, Math.min(100, Math.round((sumLoaded / sumTotal) * 100)));
-      } else if (status === 'progress' && 'progress' in info && typeof info.progress === 'number') {
-        progress = Math.max(0, Math.min(100, Math.round(info.progress)));
+    let sumLoaded = 0;
+    let sumTotal = 0;
+    for (const entry of fileTotals.values()) {
+      if (entry.total > 0) {
+        sumLoaded += Math.min(entry.loaded, entry.total);
+        sumTotal += entry.total;
       }
     }
 
-    // Keep overall download progress monotonic within a load pass
+    // Reset monotonic progress floor when large ONNX weights start downloading after small JSON files
+    if (sumTotal > 0 && lastTotalBytes > 0 && sumTotal > lastTotalBytes * 2) {
+      lastPercent = -1;
+    }
+    if (sumTotal > lastTotalBytes) {
+      lastTotalBytes = sumTotal;
+    }
+
+    let progress = lastPercent >= 0 ? lastPercent : 0;
+    if (status === 'progress_total' && 'progress' in info && typeof info.progress === 'number') {
+      progress = Math.max(0, Math.min(99, Math.round(info.progress)));
+    } else if (sumTotal > 0) {
+      progress = Math.max(0, Math.min(99, Math.round((sumLoaded / sumTotal) * 100)));
+    } else if (status === 'progress' && 'progress' in info && typeof info.progress === 'number') {
+      progress = Math.max(0, Math.min(99, Math.round(info.progress)));
+    }
+
+    // Keep overall download progress monotonic within a weight-download pass
     if (lastPercent >= 0 && progress < lastPercent) {
       progress = lastPercent;
     }
 
-    const isMajorTransition = lastStatus === '' || (status === 'done' && progress === 100);
+    const isMajorTransition = lastStatus === '' || (status === 'done' && Boolean(file?.match(/\.onnx/i)));
     if (!isMajorTransition && progress === lastPercent) {
       return;
     }
@@ -549,6 +558,10 @@ async function loadWhisperModel(
       devicesToTry.push('wasm');
     } else if (settings.asrBackend === 'webgpu') {
       devicesToTry.push('webgpu', 'wasm');
+    } else if (settings.asrPrecision === 'q8') {
+      // ONNX Runtime WebGPU falls back to slow host-synced kernels for Q8 integer ops;
+      // route auto+q8 to WASM first (faster than WebGPU Q8 in real-browser benchmarks).
+      devicesToTry.push('wasm', ...(gpuCaps.available ? (['webgpu'] as const) : []));
     } else if (gpuCaps.available) {
       devicesToTry.push('webgpu', 'wasm');
     } else {
@@ -571,13 +584,14 @@ async function loadWhisperModel(
       });
 
       for (const candidate of dtypeCandidates) {
+        const attemptProgress = createProgressEmitter(requestId, modelId);
         for (const host of orderedHosts) {
           try {
             applyModelHostEnv(settings, modelId, isOpfs ? undefined : host);
             model = (await WhisperForConditionalGeneration.from_pretrained(modelId, {
               device,
               dtype: candidate.dtype as PretrainedModelOptions['dtype'],
-              progress_callback: progressCallback,
+              progress_callback: attemptProgress,
             })) as WhisperForConditionalGeneration;
             chosenBackend = device;
             chosenDtypeLabel = candidate.label;
@@ -776,32 +790,33 @@ async function transcribeSingleWindow(
   let encoderOutputs: Tensor | undefined;
 
   try {
-    // Reuse Whisper encoder output across auto language detection + transcription
-    // to avoid running the audio encoder twice per speech chunk.
-    if (!explicitSource && isMultilingual && genConfig?.lang_to_id) {
-      const modelInternal = loadedModel as unknown as {
-        _prepare_encoder_decoder_kwargs_for_generation?: (args: {
-          inputs_tensor: Tensor;
-          model_inputs: Record<string, unknown>;
-          model_input_name: string;
-          generation_config: Record<string, unknown>;
-        }) => Promise<{ encoder_outputs?: Tensor }>;
-      };
+    // Prepare encoder_outputs explicitly for both auto-detect and explicit-language modes so
+    // the GPU tensor is reused across language detection + transcription AND deterministically
+    // disposed in `finally` (avoiding WebGPU VRAM leaks in Transformers.js v4).
+    const modelInternal = loadedModel as unknown as {
+      _prepare_encoder_decoder_kwargs_for_generation?: (args: {
+        inputs_tensor: Tensor;
+        model_inputs: Record<string, unknown>;
+        model_input_name: string;
+        generation_config: Record<string, unknown>;
+      }) => Promise<{ encoder_outputs?: Tensor }>;
+    };
 
-      if (typeof modelInternal._prepare_encoder_decoder_kwargs_for_generation === 'function') {
-        try {
-          const encPrepared = await modelInternal._prepare_encoder_decoder_kwargs_for_generation({
-            inputs_tensor: inputFeatures,
-            model_inputs: { input_features: inputFeatures },
-            model_input_name: 'input_features',
-            generation_config: { guidance_scale: null },
-          });
-          encoderOutputs = encPrepared.encoder_outputs;
-        } catch {
-          encoderOutputs = undefined;
-        }
+    if (typeof modelInternal._prepare_encoder_decoder_kwargs_for_generation === 'function') {
+      try {
+        const encPrepared = await modelInternal._prepare_encoder_decoder_kwargs_for_generation({
+          inputs_tensor: inputFeatures,
+          model_inputs: { input_features: inputFeatures },
+          model_input_name: 'input_features',
+          generation_config: { guidance_scale: null },
+        });
+        encoderOutputs = encPrepared.encoder_outputs;
+      } catch {
+        encoderOutputs = undefined;
       }
+    }
 
+    if (!explicitSource && isMultilingual && genConfig?.lang_to_id) {
       const detected = await detectWhisperLanguage(
         loadedModel,
         inputFeatures,
@@ -818,7 +833,7 @@ async function transcribeSingleWindow(
       inputs: inputFeatures,
       ...(encoderOutputs ? { encoder_outputs: encoderOutputs } : {}),
       return_timestamps: true,
-      max_new_tokens: 128,
+      max_new_tokens: 256,
       no_repeat_ngram_size: 4,
       repetition_penalty: 1.05,
     };
@@ -860,9 +875,10 @@ async function transcribeSingleWindow(
 
     const windowDuration = Math.max(0.25, windowEndSec - windowStartSec);
     const cues: AsrRecognizedCue[] = [];
+    // Do NOT report unverified/hallucinated rawDetectedLang when no valid speech cue survives filtering.
     let latestLang = explicitSource
       ? normalizeLanguageCode(sourceLanguage)
-      : normalizeLanguageCode(rawDetectedLang);
+      : 'unknown';
 
     const appendCandidate = (
       textRaw: string,
@@ -873,13 +889,21 @@ async function transcribeSingleWindow(
       const cleaned = cleanRecognizedText(textRaw);
       if (!cleaned || isLikelyHallucination(cleaned)) return;
 
-      const resolvedLang = explicitSource
+      let resolvedLang = explicitSource
         ? normalizeLanguageCode(sourceLanguage)
         : stabilizeDetectedLanguage(
             chunkLang || rawDetectedLang,
             cleaned,
             langHistory
           );
+      // Guard against rare unsupported Whisper noise tokens (e.g. 'telugu' on SFX/music)
+      // when rolling history already established a supported language.
+      if (!explicitSource && resolvedLang !== 'unknown' && !getLanguageEntry(resolvedLang)) {
+        const recentSupported = [...langHistory]
+          .reverse()
+          .find((l) => Boolean(getLanguageEntry(l)));
+        resolvedLang = recentSupported ?? 'unknown';
+      }
       latestLang = resolvedLang;
 
       const clampedStart = Math.max(0, Math.min(windowDuration, relStart ?? 0));
@@ -999,11 +1023,30 @@ async function handleTranscribe(
   };
 }
 
+let asrWorkerQueue: Promise<void> = Promise.resolve();
+
 self.addEventListener('message', (event: MessageEvent<AsrWorkerRequest>) => {
   const msg = event.data;
   if (!msg || typeof msg !== 'object') return;
 
-  (async () => {
+  // Lightweight state reset can execute immediately without waiting behind active inference
+  if (msg.type === 'RESET_VIDEO') {
+    if (msg.videoKey) {
+      videoLangHistories.delete(msg.videoKey);
+    } else {
+      videoLangHistories.clear();
+    }
+    if (msg.requestId) {
+      self.postMessage({
+        type: 'RESULT',
+        requestId: msg.requestId,
+        ok: true,
+      } satisfies AsrWorkerResponse);
+    }
+    return;
+  }
+
+  const task = async () => {
     switch (msg.type) {
       case 'INIT': {
         configureOrtRuntime(msg.ortBaseUrl);
@@ -1037,22 +1080,6 @@ self.addEventListener('message', (event: MessageEvent<AsrWorkerRequest>) => {
         break;
       }
 
-      case 'RESET_VIDEO': {
-        if (msg.videoKey) {
-          videoLangHistories.delete(msg.videoKey);
-        } else {
-          videoLangHistories.clear();
-        }
-        if (msg.requestId) {
-          self.postMessage({
-            type: 'RESULT',
-            requestId: msg.requestId,
-            ok: true,
-          } satisfies AsrWorkerResponse);
-        }
-        break;
-      }
-
       case 'UNLOAD': {
         await disposeLoadedModel();
         videoLangHistories.clear();
@@ -1066,7 +1093,9 @@ self.addEventListener('message', (event: MessageEvent<AsrWorkerRequest>) => {
         break;
       }
     }
-  })().catch((err) => {
+  };
+
+  asrWorkerQueue = asrWorkerQueue.then(task, task).catch((err) => {
     const requestId = 'requestId' in msg ? msg.requestId : undefined;
     if (requestId) {
       self.postMessage({

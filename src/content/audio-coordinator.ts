@@ -75,11 +75,17 @@ export class AudioCoordinator {
 
   // Stream + AudioWorklet fallback state
   private audioCtx: AudioContext | null = null;
+  private captureMediaStream: MediaStream | null = null;
   private streamSource: MediaStreamAudioSourceNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private silentGain: GainNode | null = null;
   private streamStarting = false;
   private streamRunning = false;
+  private streamRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private streamRetryCount = 0;
+  private mseDecodeFailures = 0;
+  private mseDowngradedToStream = false;
+  private lastSeekAtMs = 0;
 
   // PCM chunk accumulator (buffers 0.5s worklet frames into 3.5s-6s chunks)
   private pcmFrames: Int16Array[] = [];
@@ -145,6 +151,8 @@ export class AudioCoordinator {
         type: 'SET_CAPTURE_ACTIVE',
         active: false,
       });
+      // Clear seenMseKeys on deactivate so re-enabling replays segments canceled while inactive.
+      this.seenMseKeys.clear();
       this.stopStreamCapture();
       this.setAudioMode('none');
       return;
@@ -199,7 +207,10 @@ export class AudioCoordinator {
     this.videoKey = videoKey;
     this.seenMseKeys.clear();
     this.receivedMseSegment = false;
+    this.mseDecodeFailures = 0;
+    this.mseDowngradedToStream = false;
     this.playingElapsedMs = 0;
+    this.streamRetryCount = 0;
     this.clearPcmBuffer();
 
     if (this.workletNode) {
@@ -244,9 +255,32 @@ export class AudioCoordinator {
     });
   }
 
+  async handleMseDecodeFailure(): Promise<boolean> {
+    if (this.destroyed || !this.active || this.captureMode === 'mse') {
+      return false;
+    }
+    this.mseDecodeFailures += 1;
+    // After 2 consecutive decode failures (e.g. Dolby ec-3 / unsupported Hi-Res / DRM enca),
+    // automatically downgrade to real-time AudioWorklet stream capture.
+    if (this.mseDecodeFailures >= 2 && !this.mseDowngradedToStream) {
+      this.mseDowngradedToStream = true;
+      this.clearMseFallbackMonitor();
+      this.postToMain({
+        source: BILI_AUTOSUB_BRIDGE_SOURCE,
+        direction: 'content-to-main',
+        type: 'SET_CAPTURE_ACTIVE',
+        active: false,
+      });
+      await this.startStreamCapture();
+      return true;
+    }
+    return false;
+  }
+
   handleSeek(currentTimeSec: number): void {
     this.clearPcmBuffer();
     this.pcmChunkStartSec = Math.max(0, currentTimeSec);
+    this.lastSeekAtMs = Date.now();
 
     if (this.workletNode) {
       try {
@@ -423,7 +457,11 @@ export class AudioCoordinator {
       }
 
       case 'MSE_AUDIO_SEGMENT': {
-        if (!this.active || this.captureMode === 'stream') {
+        if (
+          !this.active ||
+          this.captureMode === 'stream' ||
+          this.mseDowngradedToStream
+        ) {
           return;
         }
 
@@ -561,8 +599,17 @@ export class AudioCoordinator {
       const stream = captureFn.call(videoEl);
       if (stream.getAudioTracks().length === 0) {
         this.streamStarting = false;
+        // Retry briefly when metadata/audio track is not attached yet
+        if (this.streamRetryCount < 6 && !this.destroyed && this.active) {
+          this.streamRetryCount += 1;
+          this.streamRetryTimer = setTimeout(() => {
+            this.streamRetryTimer = null;
+            void this.startStreamCapture();
+          }, 800);
+        }
         return;
       }
+      this.streamRetryCount = 0;
 
       audioCtx = new AudioContext();
       if (audioCtx.state === 'suspended') {
@@ -577,8 +624,11 @@ export class AudioCoordinator {
         this.destroyed ||
         !this.active ||
         this.video !== videoEl ||
-        (this.captureMode === 'auto' && this.receivedMseSegment)
+        (this.captureMode === 'auto' && this.receivedMseSegment && !this.mseDowngradedToStream)
       ) {
+        stream.getTracks().forEach((t) => {
+          try { t.stop(); } catch { /* ignore */ }
+        });
         await audioCtx.close().catch(() => {});
         this.streamStarting = false;
         return;
@@ -603,6 +653,7 @@ export class AudioCoordinator {
       silentGain.connect(audioCtx.destination);
 
       this.audioCtx = audioCtx;
+      this.captureMediaStream = stream;
       this.streamSource = source;
       this.workletNode = worklet;
       this.silentGain = silentGain;
@@ -621,7 +672,18 @@ export class AudioCoordinator {
   private stopStreamCapture(): void {
     this.streamRunning = false;
     this.streamStarting = false;
+    if (this.streamRetryTimer !== null) {
+      clearTimeout(this.streamRetryTimer);
+      this.streamRetryTimer = null;
+    }
     this.clearPcmBuffer();
+
+    if (this.captureMediaStream) {
+      this.captureMediaStream.getTracks().forEach((t) => {
+        try { t.stop(); } catch { /* ignore */ }
+      });
+      this.captureMediaStream = null;
+    }
 
     if (this.workletNode) {
       try {
@@ -674,20 +736,26 @@ export class AudioCoordinator {
       return;
     }
 
+    // Drop stale pre-seek frames arriving right after handleSeek()
+    if (this.lastSeekAtMs > 0 && Date.now() - this.lastSeekAtMs < 350) {
+      return;
+    }
+
     const samples = new Int16Array(frame.pcm16);
     if (samples.length === 0) return;
 
     const sampleRate = frame.sampleRate || 16000;
+    const playbackRate = v && Number.isFinite(v.playbackRate) && v.playbackRate > 0 ? v.playbackRate : 1;
     const durationSec =
-      frame.durationSec > 0 ? frame.durationSec : samples.length / sampleRate;
+      (frame.durationSec > 0 ? frame.durationSec : samples.length / sampleRate) * playbackRate;
     const nowVideoSec = v ? v.currentTime : 0;
     const isSpeechFrame = frame.rms >= PCM_LOW_RMS_THRESHOLD;
 
-    // Detect unannounced time discontinuity (e.g. jump/seek > 1.5s)
+    // Detect unannounced time discontinuity (e.g. jump/seek > 2.0s accounting for playbackRate)
     if (this.pcmFrames.length > 0 && v) {
       const expectedSec =
         this.pcmChunkStartSec + this.pcmBufferedDurationSec + durationSec;
-      if (Math.abs(nowVideoSec - expectedSec) > 1.5) {
+      if (Math.abs(nowVideoSec - expectedSec) > Math.max(2.0, 1.5 * playbackRate)) {
         if (this.pcmHasSpeech && this.pcmBufferedDurationSec >= 0.8) {
           this.flushPcmBuffer();
         } else {

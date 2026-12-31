@@ -66,9 +66,9 @@ function isDuplicateOrReplacement(existing: SubtitleCue, incoming: SubtitleCue):
   const startDiff = Math.abs(existing.startTime - incoming.startTime);
   const endDiff = Math.abs(existing.endTime - incoming.endTime);
 
-  // Identical text within a nearby chunk overlap window
+  // Identical text within a genuinely overlapping chunk boundary
   if (normExisting && normExisting === normIncoming) {
-    if (overlapRatio > 0 || startDiff <= 1.5 || endDiff <= 1.5) {
+    if (overlapRatio > 0) {
       return true;
     }
   }
@@ -234,16 +234,33 @@ export class TimelineStore {
     }
   }
 
-  applyTranslations(updates: CueTranslationUpdate[]): void {
+  applyTranslations(
+    updates: CueTranslationUpdate[],
+    expectedTargetLang?: string
+  ): void {
     if (!updates || updates.length === 0) return;
+    const expectedNorm = expectedTargetLang
+      ? normalizeLanguageCode(expectedTargetLang)
+      : null;
 
     for (const update of updates) {
       const idx = this.indexById.get(update.id);
       if (idx === undefined) continue;
 
+      const normTarget = normalizeLanguageCode(update.targetLang);
+      // Ignore stale translations belonging to a previous target language
+      if (
+        expectedNorm &&
+        expectedNorm !== 'unknown' &&
+        expectedNorm !== 'auto' &&
+        normTarget !== 'unknown' &&
+        normTarget !== expectedNorm
+      ) {
+        continue;
+      }
+
       const cue = this.cues[idx];
       const trimmed = update.translatedText.trim();
-      const normTarget = normalizeLanguageCode(update.targetLang);
 
       cue.translatedText = trimmed;
       cue.targetLang = normTarget !== 'unknown' ? normTarget : update.targetLang;
@@ -291,7 +308,10 @@ export class TimelineStore {
     return activeReversed;
   }
 
-  getCuesNeedingTranslation(targetLang: string): SubtitleCue[] {
+  getCuesNeedingTranslation(
+    targetLang: string,
+    preferredEngine?: 'auto' | 'chrome-builtin' | 'local-nllb'
+  ): SubtitleCue[] {
     const normalizedTarget = normalizeLanguageCode(targetLang);
     if (normalizedTarget === 'unknown' || normalizedTarget === 'auto') {
       return [];
@@ -305,9 +325,14 @@ export class TimelineStore {
       if (normalizedDetected === normalizedTarget) {
         return false;
       }
+      const engineMatches =
+        !preferredEngine ||
+        preferredEngine === 'auto' ||
+        cue.translationEngine === preferredEngine;
       const hasMatchingTranslation =
         Boolean(cue.translatedText && cue.translatedText.trim().length > 0) &&
-        normalizeLanguageCode(cue.targetLang) === normalizedTarget;
+        normalizeLanguageCode(cue.targetLang) === normalizedTarget &&
+        engineMatches;
       return !hasMatchingTranslation;
     });
   }

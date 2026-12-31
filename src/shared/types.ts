@@ -238,6 +238,7 @@ export type RuntimeMessage =
       fmp4Base64: string;
       startTimeSec: number;
       durationSec: number;
+      playheadSec?: number;
       settings: ExtensionSettings;
       browserLanguage: string;
     }
@@ -271,6 +272,26 @@ export type RuntimeMessage =
       videoKey?: string;
     }
   | {
+      type: 'CANCEL_TRANSLATION_JOBS';
+      target: 'offscreen';
+      tabId?: number;
+      videoKey?: string;
+    }
+  | {
+      type: 'SEEK_VIDEO_JOBS';
+      target: 'offscreen';
+      tabId?: number;
+      videoKey: string;
+      currentTimeSec: number;
+    }
+  | {
+      type: 'UPDATE_PLAYHEAD';
+      target: 'offscreen';
+      tabId?: number;
+      videoKey: string;
+      currentTimeSec: number;
+    }
+  | {
       type: 'PRELOAD_MODEL';
       target: 'offscreen';
       modelId: AsrModelId;
@@ -299,7 +320,15 @@ export type RuntimeMessage =
   | {
       type: 'ENGINE_STATUS_PUSH';
       tabId?: number;
+      videoKey?: string;
       status: EngineStatus;
+    }
+  | {
+      type: 'AUDIO_DECODE_FAILED_PUSH';
+      tabId?: number;
+      videoKey: string;
+      mimeType?: string;
+      error: string;
     }
   | {
       type: 'CUES_READY_PUSH';

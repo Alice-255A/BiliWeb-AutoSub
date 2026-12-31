@@ -92,8 +92,8 @@
   box-sizing: border-box !important;
 }
 
-.bili-autosub-btn:hover .bili-autosub-menu,
-.bili-autosub-btn:focus-within .bili-autosub-menu,
+/* Only open menu when explicitly toggled open via click/keyboard or hovered while NOT explicitly dismissed */
+.bili-autosub-btn:hover:not(.bili-autosub-menu-dismissed) .bili-autosub-menu,
 .bili-autosub-btn.bili-autosub-menu-open .bili-autosub-menu {
   display: block !important;
   visibility: visible !important;
@@ -112,7 +112,7 @@
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 6px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
-  max-height: min(440px, calc(100% - 56px), 66vh);
+  max-height: min(440px, 66vh);
   overflow-x: hidden !important;
   overflow-y: auto !important;
   overscroll-behavior: contain;

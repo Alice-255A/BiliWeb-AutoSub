@@ -16,8 +16,10 @@
   "host_permissions": [
     "https://www.bilibili.com/*",
     "https://huggingface.co/*",
+    "https://*.huggingface.co/*",
     "https://*.hf.co/*",
-    "https://hf-mirror.com/*"
+    "https://hf-mirror.com/*",
+    "https://*.hf-mirror.com/*"
   ],
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
@@ -40,9 +42,12 @@
     {
       "matches": [
         "https://www.bilibili.com/video/*",
+        "https://www.bilibili.com/s/video/*",
         "https://www.bilibili.com/bangumi/play/*",
         "https://www.bilibili.com/list/*",
-        "https://www.bilibili.com/cheese/play/*"
+        "https://www.bilibili.com/medialist/play/*",
+        "https://www.bilibili.com/cheese/play/*",
+        "https://www.bilibili.com/festival/*"
       ],
       "js": ["content-main.js"],
       "run_at": "document_start",
@@ -51,9 +56,12 @@
     {
       "matches": [
         "https://www.bilibili.com/video/*",
+        "https://www.bilibili.com/s/video/*",
         "https://www.bilibili.com/bangumi/play/*",
         "https://www.bilibili.com/list/*",
-        "https://www.bilibili.com/cheese/play/*"
+        "https://www.bilibili.com/medialist/play/*",
+        "https://www.bilibili.com/cheese/play/*",
+        "https://www.bilibili.com/festival/*"
       ],
       "js": ["content-ui.js"],
       "css": ["styles.css"],

@@ -240,6 +240,7 @@ async function isWebGpuAdapterAvailable(): Promise<boolean> {
 function createProgressEmitter(id?: string) {
   const fileTotals = new Map<string, { loaded: number; total: number }>();
   let lastPercent = -1;
+  let lastTotalBytes = 0;
   let lastStatus = '';
   let lastEmitAt = 0;
 
@@ -275,30 +276,38 @@ function createProgressEmitter(id?: string) {
       }
     }
 
+    let sumLoaded = 0;
+    let sumTotal = 0;
+    for (const entry of fileTotals.values()) {
+      if (entry.total > 0) {
+        sumLoaded += Math.min(entry.loaded, entry.total);
+        sumTotal += entry.total;
+      }
+    }
+
+    // When a large weight file (.onnx) joins after tiny metadata files (.json),
+    // reset monotonic floor so the real 0..99% weight download progress streams cleanly.
+    if (sumTotal > 0 && lastTotalBytes > 0 && sumTotal > lastTotalBytes * 2) {
+      lastPercent = -1;
+    }
+    if (sumTotal > lastTotalBytes) {
+      lastTotalBytes = sumTotal;
+    }
+
     let progress = lastPercent >= 0 ? lastPercent : 0;
     if (status === 'progress_total' && 'progress' in info && typeof info.progress === 'number') {
-      progress = Math.max(0, Math.min(100, Math.round(info.progress)));
-    } else {
-      let sumLoaded = 0;
-      let sumTotal = 0;
-      for (const entry of fileTotals.values()) {
-        if (entry.total > 0) {
-          sumLoaded += Math.min(entry.loaded, entry.total);
-          sumTotal += entry.total;
-        }
-      }
-      if (sumTotal > 0) {
-        progress = Math.max(0, Math.min(100, Math.round((sumLoaded / sumTotal) * 100)));
-      } else if (status === 'progress' && 'progress' in info && typeof info.progress === 'number') {
-        progress = Math.max(0, Math.min(100, Math.round(info.progress)));
-      }
+      progress = Math.max(0, Math.min(99, Math.round(info.progress)));
+    } else if (sumTotal > 0) {
+      progress = Math.max(0, Math.min(99, Math.round((sumLoaded / sumTotal) * 100)));
+    } else if (status === 'progress' && 'progress' in info && typeof info.progress === 'number') {
+      progress = Math.max(0, Math.min(99, Math.round(info.progress)));
     }
 
     if (lastPercent >= 0 && progress < lastPercent) {
       progress = lastPercent;
     }
 
-    const isMajorTransition = lastStatus === '' || (status === 'done' && progress === 100);
+    const isMajorTransition = lastStatus === '' || (status === 'done' && file?.endsWith('.onnx'));
     if (!isMajorTransition && progress === lastPercent) {
       return;
     }
@@ -356,7 +365,6 @@ async function ensureTranslatorLoaded(
     configureOrtRuntime();
     await disposeTranslator();
 
-    const progressCallback = createProgressEmitter(requestId);
     const isOpfs = settings.modelHost === 'local-opfs';
     const hostCandidates = isOpfs ? ['local-opfs'] : resolveModelHostUrls(settings);
 
@@ -364,15 +372,16 @@ async function ensureTranslatorLoaded(
       throw new Error('未配置可用的模型下载镜像源');
     }
 
+    // For Xenova/nllb-200-distilled-600M:
+    // - `q8` (_quantized.onnx) is ~853 MB total (400MB enc + 453MB dec) and runs reliably on WASM
+    //   without competing with Whisper ASR for WebGPU VRAM or exceeding GPU buffer limits.
+    // - `q4` is 2.22 GB (fp32 embeddings) and causes browser OOM crashes; avoid it.
     const useWebGpu =
-      settings.asrBackend !== 'wasm' && (await isWebGpuAdapterAvailable());
-
-    // Try quantized configs: WebGPU q4 -> WebGPU q8 -> WASM q8
+      isOpfs && settings.asrBackend !== 'wasm' && (await isWebGpuAdapterAvailable());
     const attempts: Array<{ device: 'webgpu' | 'wasm'; dtype: DataType }> = useWebGpu
       ? [
-          { device: 'webgpu', dtype: 'q4' },
-          { device: 'webgpu', dtype: 'q8' },
           { device: 'wasm', dtype: 'q8' },
+          { device: 'webgpu', dtype: 'q4f16' },
         ]
       : [{ device: 'wasm', dtype: 'q8' }];
 
@@ -381,6 +390,7 @@ async function ensureTranslatorLoaded(
     let lastError: unknown = null;
 
     for (const attempt of attempts) {
+      const progressCallback = createProgressEmitter(requestId);
       for (const host of hostCandidates) {
         try {
           applyModelHostEnv(settings, isOpfs ? undefined : host);
@@ -395,7 +405,14 @@ async function ensureTranslatorLoaded(
           lastError = err;
         }
       }
-      if (instance) break;
+      if (instance) {
+        progressCallback({
+          status: 'ready',
+          task: 'translation',
+          model: NLLB_TRANSLATION_MODEL_ID,
+        });
+        break;
+      }
     }
 
     if (!instance) {
@@ -406,12 +423,6 @@ async function ensureTranslatorLoaded(
     loadedPipeline = instance;
     loadedHostKey = key;
     loadedBackend = chosenBackend;
-
-    progressCallback({
-      status: 'ready',
-      task: 'translation',
-      model: NLLB_TRANSLATION_MODEL_ID,
-    });
   })();
 
   try {
@@ -426,11 +437,13 @@ async function ensureTranslatorLoaded(
   return loadedPipeline;
 }
 
+let workerQueue: Promise<void> = Promise.resolve();
+
 self.addEventListener('message', (event: MessageEvent<TranslateWorkerRequest>) => {
   const msg = event.data;
   if (!msg || typeof msg !== 'object') return;
 
-  (async () => {
+  const task = async () => {
     switch (msg.type) {
       case 'INIT': {
         configureOrtRuntime(msg.ortBaseUrl);
@@ -498,7 +511,9 @@ self.addEventListener('message', (event: MessageEvent<TranslateWorkerRequest>) =
         break;
       }
     }
-  })().catch((err) => {
+  };
+
+  workerQueue = workerQueue.then(task, task).catch((err) => {
     const id = 'id' in msg ? msg.id : undefined;
     if (id) {
       self.postMessage({

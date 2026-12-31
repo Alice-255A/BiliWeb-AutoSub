@@ -281,8 +281,18 @@ async function init(): Promise<void> {
   chrome.runtime.onMessage.addListener((msg: RuntimeMessage) => {
     if (msg?.type === 'ENGINE_STATUS_PUSH' && currentState) {
       if (!msg.tabId || msg.tabId === currentState.tabId) {
-        currentState.status = msg.status;
-        renderStatus(msg.status, currentState);
+        if (
+          msg.videoKey &&
+          currentState.videoKey &&
+          msg.videoKey !== currentState.videoKey
+        ) {
+          return;
+        }
+        currentState.status = {
+          ...currentState.status,
+          ...msg.status,
+        };
+        renderStatus(currentState.status, currentState);
       }
     }
   });

@@ -1,10 +1,17 @@
-import { normalizeSubtitleTextForLanguage } from '@/shared/chinese-script';
+import {
+  normalizeSubtitleTextForLanguage,
+  toTraditionalChinese,
+} from '@/shared/chinese-script';
 import {
   normalizeLanguageCode,
   shouldTranslateLanguage,
   toChromeTranslatorCode,
 } from '@/shared/languages';
-import type { ExtensionSettings, TranslationEngineUsed } from '@/shared/types';
+import type {
+  ExtensionSettings,
+  TranslationEnginePref,
+  TranslationEngineUsed,
+} from '@/shared/types';
 import type {
   TranslateWorkerRequest,
   TranslateWorkerResponse,
@@ -59,6 +66,7 @@ export interface NllbTranslateBackend {
     settings: ExtensionSettings;
   }): Promise<string>;
   preload?(settings: ExtensionSettings): Promise<void>;
+  isLoading?(): boolean;
   dispose?(): void;
 }
 
@@ -184,6 +192,8 @@ export class WorkerNllbTranslateBackend implements NllbTranslateBackend {
   private readonly ortBaseUrl: string;
   private readonly onProgress?: (event: TranslationProgressEvent) => void;
   private seq = 0;
+  private modelReady = false;
+  private loadingCount = 0;
   private pending = new Map<
     string,
     {
@@ -211,6 +221,9 @@ export class WorkerNllbTranslateBackend implements NllbTranslateBackend {
       if (!msg || typeof msg !== 'object') return;
 
       if (msg.type === 'PROGRESS') {
+        if (msg.status === 'ready') {
+          this.modelReady = true;
+        }
         this.onProgress?.({
           modelId: msg.modelId,
           file: msg.file,
@@ -236,6 +249,7 @@ export class WorkerNllbTranslateBackend implements NllbTranslateBackend {
       this.pending.clear();
       this.worker?.terminate();
       this.worker = null;
+      this.modelReady = false;
     });
 
     this.worker = worker;
@@ -253,16 +267,26 @@ export class WorkerNllbTranslateBackend implements NllbTranslateBackend {
     });
   }
 
+  isLoading(): boolean {
+    return !this.modelReady && this.loadingCount > 0;
+  }
+
   async preload(settings: ExtensionSettings): Promise<void> {
     const id = `tr-preload-${++this.seq}`;
-    const res = await this.callWorker({
-      type: 'PRELOAD',
-      id,
-      settings,
-      ortBaseUrl: this.ortBaseUrl,
-    });
-    if (!res.ok) {
-      throw new Error(res.error);
+    this.loadingCount++;
+    try {
+      const res = await this.callWorker({
+        type: 'PRELOAD',
+        id,
+        settings,
+        ortBaseUrl: this.ortBaseUrl,
+      });
+      if (!res.ok) {
+        throw new Error(res.error);
+      }
+      this.modelReady = true;
+    } finally {
+      this.loadingCount = Math.max(0, this.loadingCount - 1);
     }
   }
 
@@ -273,22 +297,33 @@ export class WorkerNllbTranslateBackend implements NllbTranslateBackend {
     settings: ExtensionSettings;
   }): Promise<string> {
     const id = `tr-run-${++this.seq}`;
-    const res = await this.callWorker({
-      type: 'TRANSLATE',
-      id,
-      text: req.text,
-      sourceLang: req.sourceLang,
-      targetLang: req.targetLang,
-      settings: req.settings,
-      ortBaseUrl: this.ortBaseUrl,
-    });
-    if (!res.ok) {
-      throw new Error(res.error);
+    const wasReady = this.modelReady;
+    if (!wasReady) this.loadingCount++;
+    try {
+      const res = await this.callWorker({
+        type: 'TRANSLATE',
+        id,
+        text: req.text,
+        sourceLang: req.sourceLang,
+        targetLang: req.targetLang,
+        settings: req.settings,
+        ortBaseUrl: this.ortBaseUrl,
+      });
+      if (!res.ok) {
+        throw new Error(res.error);
+      }
+      this.modelReady = true;
+      return res.translatedText ?? '';
+    } finally {
+      if (!wasReady) {
+        this.loadingCount = Math.max(0, this.loadingCount - 1);
+      }
     }
-    return res.translatedText ?? '';
   }
 
   dispose(): void {
+    this.modelReady = false;
+    this.loadingCount = 0;
     if (this.worker) {
       try {
         this.worker.postMessage({ type: 'UNLOAD' } satisfies TranslateWorkerRequest);
@@ -373,16 +408,30 @@ export class LocalTranslationCoordinator {
     return this.nllbBackend;
   }
 
+  private isCacheEntryCompatible(
+    engine: TranslationEngineUsed,
+    pref?: TranslationEnginePref
+  ): boolean {
+    if (!pref || pref === 'auto') return true;
+    return engine === pref;
+  }
+
   getCachedTranslation(
     sourceLang: string,
     targetLang: string,
-    text: string
+    text: string,
+    enginePref?: TranslationEnginePref
   ): CachedTranslationEntry | undefined {
     const trimmed = text.trim();
     if (!trimmed) return undefined;
     const src = normalizeLanguageCode(sourceLang);
     const tgt = normalizeLanguageCode(targetLang);
-    return this.cache.get(this.makeCacheKey(src, tgt, trimmed));
+    const entry = this.cache.get(this.makeCacheKey(src, tgt, trimmed));
+    if (!entry) return undefined;
+    if (!this.isCacheEntryCompatible(entry.engine, enginePref)) {
+      return undefined;
+    }
+    return entry;
   }
 
   async checkChromeAvailability(
@@ -431,7 +480,7 @@ export class LocalTranslationCoordinator {
 
     const cacheKey = this.makeCacheKey(src, tgt, trimmed);
     const cached = this.cache.get(cacheKey);
-    if (cached) {
+    if (cached && this.isCacheEntryCompatible(cached.engine, req.settings.translationEngine)) {
       return {
         translatedText: cached.translatedText,
         engine: cached.engine,
@@ -441,7 +490,7 @@ export class LocalTranslationCoordinator {
       };
     }
 
-    // Fast path: Traditional Chinese -> Simplified Chinese via local OpenCC (0ms, zero model cost)
+    // Fast path: Traditional <-> Simplified Chinese via local OpenCC (0ms, zero model cost)
     if (src === 'zh-Hant' && tgt === 'zh-Hans') {
       const simplified = normalizeSubtitleTextForLanguage(trimmed, 'zh-Hans').trim();
       if (simplified) {
@@ -451,6 +500,22 @@ export class LocalTranslationCoordinator {
         });
         return {
           translatedText: simplified,
+          engine: 'chrome-builtin',
+          skipped: false,
+          fromCache: false,
+          downloadNeeded: null,
+        };
+      }
+    }
+    if (src === 'zh-Hans' && tgt === 'zh-Hant') {
+      const traditional = toTraditionalChinese(trimmed).trim();
+      if (traditional) {
+        this.cache.set(cacheKey, {
+          translatedText: traditional,
+          engine: 'chrome-builtin',
+        });
+        return {
+          translatedText: traditional,
           engine: 'chrome-builtin',
           skipped: false,
           fromCache: false,
@@ -695,6 +760,12 @@ export class LocalTranslationCoordinator {
     if (this.nllbBackend) {
       this.nllbBackend.dispose?.();
       this.nllbBackend = null;
+    }
+  }
+
+  disposeNllbIfLoading(): void {
+    if (this.nllbBackend?.isLoading?.()) {
+      this.disposeNllb();
     }
   }
 

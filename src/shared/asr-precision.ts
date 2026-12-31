@@ -62,8 +62,8 @@ export const ASR_PRECISION_OPTIONS: ReadonlyArray<SelectOptionMeta<AsrPrecisionP
   },
   {
     value: 'q8',
-    label: '全 Q8 量化 (通用 8-bit，CPU/WASM 兼容最佳)',
-    shortLabel: '全 Q8 (通用)',
+    label: '全 Q8 量化 (通用 8-bit，自动模式优先使用 CPU/WASM 避免 GPU 回退慢算子)',
+    shortLabel: '全 Q8 (CPU/WASM 优先)',
   },
 ];
 

@@ -1,9 +1,11 @@
 import * as OpenCC from 'opencc-js/t2cn';
+import * as OpenCC_Cn2t from 'opencc-js/cn2t';
 import { normalizeLanguageCode } from './languages';
 
 type ConverterFn = (input: string) => string;
 
 let cachedT2CnConverter: ConverterFn | null = null;
+let cachedCn2TConverter: ConverterFn | null = null;
 
 /**
  * Supplemental mappings for HK/TW Traditional variants and Japanese Shinjitai glyphs
@@ -175,11 +177,31 @@ const SUPPLEMENTAL_REGEX = new RegExp(
   'gu'
 );
 
+// Unambiguous verb + aspect particle `著` -> `着` patterns left unconverted by OpenCC `t2cn`
+// (preserves legitimate Mainland `著` nouns like 著名/著作/显著/原著/专著/作者/编著).
+const ASPECT_ZHE_REGEX =
+  /(?<=[听看穿说写想坐站走拿带留抱等找睡醒学用做笑哭盯跟朝沿靠顺趁凭接连活藏忙急累痛冷饿冻烫伤碰摸望瞧指举扛提抓握踩骑开关放摆挂贴铺盖压挤围绕念记盼瞒宠惯护守陪拉牵扶背搂亲咬吹打喝吃跑跳唱读问帮教玩画算数试滚飘浮飞沉落流洒滴冒闪亮照刮下结融燃烧烤煮蒸煎炒变长躺趴蹲跪])著/gu;
+
 function getT2CnConverter(): ConverterFn {
   if (!cachedT2CnConverter) {
     cachedT2CnConverter = OpenCC.Converter({ from: 't', to: 'cn' });
   }
   return cachedT2CnConverter;
+}
+
+function getCn2TConverter(): ConverterFn {
+  if (!cachedCn2TConverter) {
+    cachedCn2TConverter = OpenCC_Cn2t.Converter({ from: 'cn', to: 't' });
+  }
+  return cachedCn2TConverter;
+}
+
+/**
+ * Converts Simplified Chinese into Traditional Chinese (`zh-Hant`) locally via OpenCC.
+ */
+export function toTraditionalChinese(text: string): string {
+  if (!text) return text;
+  return getCn2TConverter()(text);
 }
 
 /**
@@ -190,10 +212,9 @@ function getT2CnConverter(): ConverterFn {
 export function toSimplifiedChinese(text: string): string {
   if (!text) return text;
   const converted = getT2CnConverter()(text);
-  return converted.replace(
-    SUPPLEMENTAL_REGEX,
-    (ch) => SUPPLEMENTAL_TO_SIMPLIFIED[ch] ?? ch
-  );
+  return converted
+    .replace(SUPPLEMENTAL_REGEX, (ch) => SUPPLEMENTAL_TO_SIMPLIFIED[ch] ?? ch)
+    .replace(ASPECT_ZHE_REGEX, '着');
 }
 
 /**

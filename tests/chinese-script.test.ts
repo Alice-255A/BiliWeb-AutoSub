@@ -27,6 +27,9 @@ describe('chinese-script (Traditional -> Simplified normalization)', () => {
     expect(toSimplifiedChinese('経済と歴史、天気、動画の翻訳、実行、実际、東京駅、黒黙')).toBe(
       '经济と历史、天气、动画の翻译、实行、实际、东京站、黑默'
     );
+    expect(toSimplifiedChinese('聽著他說，看著她笑，穿著新衣；这是著名著作与显著成果。')).toBe(
+      '听着他说，看着她笑，穿着新衣；这是著名著作与显著成果。'
+    );
   });
 
   it('is idempotent on standard Simplified Chinese and non-CJK text', () => {

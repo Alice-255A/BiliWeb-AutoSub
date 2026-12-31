@@ -433,5 +433,51 @@ describe('LocalTranslationCoordinator', () => {
       settings: mergeSettings({ translationEnabled: true, translationEngine: 'auto' }),
     });
     expect(localConvert.translatedText).toBe('你们打算说什么？开启快乐生活');
+
+    // Fast local zh-Hans -> zh-Hant conversion without calling external translation models
+    const localToTrad = await coordinator.translate({
+      text: '欢迎来到哔哩哔哩',
+      sourceLang: 'zh-Hans',
+      targetLang: 'zh-Hant',
+      settings: mergeSettings({ translationEnabled: true, translationEngine: 'auto' }),
+    });
+    expect(localToTrad.translatedText).toBe('歡迎來到嗶哩嗶哩');
+  });
+
+  it('bypasses cached translation from a different engine when explicit engine preference changes', async () => {
+    const chromeApi: ChromeTranslatorApi = {
+      availability: vi.fn<ChromeTranslatorApi['availability']>(async () => 'available'),
+      create: vi.fn<ChromeTranslatorApi['create']>(async () => ({
+        translate: vi.fn(async () => '内置译文'),
+      })),
+    };
+    const nllbTranslate = vi.fn(async () => 'NLLB译文');
+    const coordinator = new LocalTranslationCoordinator({
+      getChromeTranslator: () => chromeApi,
+      createNllbBackend: () => ({ translate: nllbTranslate }),
+    });
+
+    const first = await coordinator.translate({
+      text: 'Engine switch test',
+      sourceLang: 'en',
+      targetLang: 'zh-Hans',
+      settings: mergeSettings({ translationEnabled: true, translationEngine: 'chrome-builtin' }),
+    });
+    expect(first.engine).toBe('chrome-builtin');
+    expect(first.translatedText).toBe('内置译文');
+
+    // Explicit switch to local-nllb must NOT serve cached chrome-builtin result
+    expect(
+      coordinator.getCachedTranslation('en', 'zh-Hans', 'Engine switch test', 'local-nllb')
+    ).toBeUndefined();
+    const second = await coordinator.translate({
+      text: 'Engine switch test',
+      sourceLang: 'en',
+      targetLang: 'zh-Hans',
+      settings: mergeSettings({ translationEnabled: true, translationEngine: 'local-nllb' }),
+    });
+    expect(second.engine).toBe('local-nllb');
+    expect(second.translatedText).toBe('NLLB译文');
+    expect(nllbTranslate).toHaveBeenCalledTimes(1);
   });
 });

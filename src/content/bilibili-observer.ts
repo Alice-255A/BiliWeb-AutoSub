@@ -1,4 +1,7 @@
 import { BILI_AUTOSUB_BRIDGE_SOURCE, type MainToContentMessage } from '../shared/types';
+import { extractBilibiliVideoKey } from '../shared/video-key';
+
+export { extractBilibiliVideoKey };
 
 export interface BilibiliPlayerRefs {
   container: HTMLElement;
@@ -51,65 +54,6 @@ export function detectHasNativeSubtitle(nativeSubtitleBtn: HTMLElement | null): 
   return false;
 }
 
-function parsePageParam(params: URLSearchParams): number {
-  const raw = params.get('p');
-  if (!raw) return 1;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
-}
-
-/**
- * Extracts a stable video key for Bilibili video, bangumi, playlist, and cheese URLs.
- */
-export function extractBilibiliVideoKey(urlStr: string): string {
-  let url: URL;
-  try {
-    url = new URL(urlStr, 'https://www.bilibili.com');
-  } catch {
-    return urlStr.trim();
-  }
-
-  const pathname = url.pathname.replace(/\/+$/, '') || '/';
-  const params = url.searchParams;
-
-  // 1. Standard video pages: /video/BV... or /video/av... (+ ?p=N)
-  const videoMatch = pathname.match(/^\/video\/(BV[0-9A-Za-z]+|av\d+)/i);
-  if (videoMatch) {
-    const id = videoMatch[1];
-    const page = parsePageParam(params);
-    return `video:${id}:p${page}`;
-  }
-
-  // 2. Bangumi / anime / documentary: /bangumi/play/ep... or ss...
-  const bangumiMatch = pathname.match(/^\/bangumi\/play\/((?:ep|ss)\d+)/i);
-  if (bangumiMatch) {
-    return `bangumi:${bangumiMatch[1].toLowerCase()}`;
-  }
-
-  // 3. Playlist / watchlater / medialist: /list/... with bvid (or oid)
-  if (pathname.startsWith('/list/')) {
-    const bvid = params.get('bvid')?.trim();
-    if (bvid) {
-      const page = parsePageParam(params);
-      return `list:${bvid}:p${page}`;
-    }
-    const oid = params.get('oid')?.trim();
-    if (oid) {
-      const page = parsePageParam(params);
-      return `list:oid${oid}:p${page}`;
-    }
-  }
-
-  // 4. Cheese / courses: /cheese/play/ep... or ss...
-  const cheeseMatch = pathname.match(/^\/cheese\/play\/((?:ep|ss)\d+)/i);
-  if (cheeseMatch) {
-    return `cheese:${cheeseMatch[1].toLowerCase()}`;
-  }
-
-  // 5. Fallback: pathname + search
-  return `${pathname}${url.search}`;
-}
-
 function isDanmakuOrOwnMutation(mutation: MutationRecord): boolean {
   const target = mutation.target;
   if (!(target instanceof Element)) return false;
@@ -119,7 +63,19 @@ function isDanmakuOrOwnMutation(mutation: MutationRecord): boolean {
     target.closest('.bili-autosub-panel') ||
     target.closest('.bili-autosub-overlay') ||
     target.closest('.bpx-player-dm-wrap') ||
-    target.closest('.bili-danmaku-x-wrap')
+    target.closest('.bili-danmaku-x-wrap') ||
+    target.closest('.bpx-player-control-top') ||
+    target.closest('.bpx-player-pbp')
+  ) {
+    return true;
+  }
+
+  // Skip pure style-only mutations outside the player container (progress bars, tooltips, comments)
+  if (
+    mutation.type === 'attributes' &&
+    mutation.attributeName === 'style' &&
+    !target.closest('.bpx-player-ctrl-subtitle') &&
+    !target.classList.contains('bpx-player-container')
   ) {
     return true;
   }
@@ -289,8 +245,8 @@ export class BilibiliObserver {
       );
 
     const video =
-      videoArea.querySelector<HTMLVideoElement>('video') ??
-      container.querySelector<HTMLVideoElement>('video');
+      videoArea.querySelector<HTMLVideoElement>('video, bwp-video') ??
+      container.querySelector<HTMLVideoElement>('video, bwp-video');
 
     const hasNativeSubtitle = detectHasNativeSubtitle(nativeSubtitleBtn);
 

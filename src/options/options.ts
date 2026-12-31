@@ -5,7 +5,7 @@ import {
   normalizeLanguageCode,
   toChromeTranslatorCode,
 } from '@/shared/languages';
-import { saveLocalModelFiles } from '@/shared/opfs-models';
+import { clearLocalModelDir, saveLocalModelFile } from '@/shared/opfs-models';
 import { loadSettings, onSettingsChanged, saveSettings } from '@/shared/settings';
 import {
   ASR_MODEL_CATALOG,
@@ -139,8 +139,27 @@ async function detectEnvironment(): Promise<void> {
   }
 
   if (getChromeTranslatorGlobal()) {
-    elEnvChromeTranslator.textContent = 'Chrome 内置翻译：支持';
-    elEnvChromeTranslator.classList.add('ok');
+    try {
+      const api = getChromeTranslatorGlobal()!;
+      const probeSrc = browserLanguage === 'en' ? 'ja' : 'en';
+      const avail = await api.availability({
+        sourceLanguage: probeSrc,
+        targetLanguage: toChromeTranslatorCode(browserLanguage),
+      });
+      if (avail === 'available') {
+        elEnvChromeTranslator.textContent = 'Chrome 内置翻译：可用';
+        elEnvChromeTranslator.classList.add('ok');
+      } else if (avail === 'downloadable' || avail === 'downloading') {
+        elEnvChromeTranslator.textContent = 'Chrome 内置翻译：支持 (需下载语言包)';
+        elEnvChromeTranslator.classList.add('ok');
+      } else {
+        elEnvChromeTranslator.textContent = 'Chrome 内置翻译：当前语种不支持 (将回退本地 NLLB)';
+        elEnvChromeTranslator.classList.add('warn');
+      }
+    } catch {
+      elEnvChromeTranslator.textContent = 'Chrome 内置翻译：不可用 (将自动回退本地 NLLB)';
+      elEnvChromeTranslator.classList.add('warn');
+    }
   } else {
     elEnvChromeTranslator.textContent = 'Chrome 内置翻译：不可用 (将自动回退本地 NLLB)';
     elEnvChromeTranslator.classList.add('warn');
@@ -291,13 +310,20 @@ function renderModelCatalog(): void {
       btnDel.className = 'btn btn-danger btn-sm';
       btnDel.textContent = '删除缓存';
       btnDel.addEventListener('click', async () => {
-        await ensureOffscreen();
-        await chrome.runtime.sendMessage({
-          type: 'CLEAR_MODEL_CACHE',
-          target: 'offscreen',
-          modelId: item.id,
-        } satisfies RuntimeMessage);
-        await refreshCacheStatus();
+        btnDel.disabled = true;
+        try {
+          await ensureOffscreen();
+          await chrome.runtime.sendMessage({
+            type: 'CLEAR_MODEL_CACHE',
+            target: 'offscreen',
+            modelId: item.id,
+          } satisfies RuntimeMessage);
+          await refreshCacheStatus();
+        } catch (err) {
+          elDownloadFile.textContent = `删除缓存失败：${err instanceof Error ? err.message : String(err)}`;
+        } finally {
+          btnDel.disabled = false;
+        }
       });
       actions.appendChild(btnDel);
     }
@@ -346,7 +372,7 @@ async function preloadAsrModel(modelId: AsrModelId): Promise<void> {
   }
 }
 
-function renderSettingsForm(s: ExtensionSettings): void {
+function renderSettingsForm(s: ExtensionSettings, skipCatalogRender = false): void {
   elOptAsrBackend.value = s.asrBackend;
   elOptAsrPrecision.value = s.asrPrecision;
   elOptSourceLang.value = s.sourceLanguage;
@@ -378,15 +404,21 @@ function renderSettingsForm(s: ExtensionSettings): void {
     sec.style.display = s.displayMode === 'bilingual' ? 'block' : 'none';
   }
 
-  renderModelCatalog();
+  if (!skipCatalogRender) {
+    renderModelCatalog();
+  }
 }
 
 let patchChain: Promise<void> = Promise.resolve();
+let styleDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-function patchSettings(patch: Partial<ExtensionSettings>): Promise<void> {
+function patchSettings(
+  patch: Partial<ExtensionSettings>,
+  skipCatalogRender = false
+): Promise<void> {
   const run = async (): Promise<void> => {
     currentSettings = await saveSettings(patch);
-    renderSettingsForm(currentSettings);
+    renderSettingsForm(currentSettings, skipCatalogRender);
   };
   const next = patchChain.then(run, run);
   patchChain = next;
@@ -435,13 +467,24 @@ function bindEvents(): void {
   });
 
   const updateStyle = () => {
-    void patchSettings({
-      subtitleStyle: {
-        fontSize: Number(elOptFontSize.value),
-        bottomOffsetPx: Number(elOptBottomOffset.value),
-        bgOpacity: Number(elOptBgOpacity.value),
-      },
-    });
+    const nextStyle = {
+      fontSize: Number(elOptFontSize.value),
+      bottomOffsetPx: Number(elOptBottomOffset.value),
+      bgOpacity: Number(elOptBgOpacity.value),
+    };
+    elFontSizeVal.textContent = `${nextStyle.fontSize}px`;
+    elBottomOffsetVal.textContent = `${nextStyle.bottomOffsetPx}px`;
+    elBgOpacityVal.textContent = `${Math.round(nextStyle.bgOpacity * 100)}%`;
+    elStylePreviewPill.style.fontSize = `${nextStyle.fontSize}px`;
+    elStylePreviewPill.style.background = `rgba(0, 0, 0, ${nextStyle.bgOpacity})`;
+
+    if (styleDebounceTimer !== null) {
+      clearTimeout(styleDebounceTimer);
+    }
+    styleDebounceTimer = setTimeout(() => {
+      styleDebounceTimer = null;
+      void patchSettings({ subtitleStyle: nextStyle }, true);
+    }, 120);
   };
   elOptFontSize.addEventListener('input', updateStyle);
   elOptBottomOffset.addEventListener('input', updateStyle);
@@ -495,6 +538,17 @@ function bindEvents(): void {
       });
       instance.destroy?.();
       elChromePackStatus.textContent = `离线语言包 ${src} -> ${tgt} 已就绪`;
+      try {
+        await ensureOffscreen();
+        await chrome.runtime.sendMessage({
+          type: 'CHROME_TRANSLATION_PACK_READY',
+          target: 'offscreen',
+          sourceLang: elPackSourceLang.value,
+          targetLang: elPackTargetLang.value,
+        } satisfies RuntimeMessage);
+      } catch {
+        // Ignore if offscreen not active
+      }
     } catch (err) {
       elChromePackStatus.textContent = `准备失败：${err instanceof Error ? err.message : String(err)}`;
     } finally {
@@ -523,19 +577,28 @@ function bindEvents(): void {
       } else {
         elDownloadFile.textContent = `下载失败：${res?.error ?? '未知错误'}`;
       }
+    } catch (err) {
+      elDownloadFile.textContent = `下载失败：${err instanceof Error ? err.message : String(err)}`;
     } finally {
       elBtnPreloadNllb.disabled = false;
     }
   });
 
   elBtnClearAllCache.addEventListener('click', async () => {
-    await ensureOffscreen();
-    await chrome.runtime.sendMessage({
-      type: 'CLEAR_MODEL_CACHE',
-      target: 'offscreen',
-    } satisfies RuntimeMessage);
-    await refreshCacheStatus();
-    elImportStatus.textContent = '已清空全部本地缓存模型';
+    elBtnClearAllCache.disabled = true;
+    try {
+      await ensureOffscreen();
+      await chrome.runtime.sendMessage({
+        type: 'CLEAR_MODEL_CACHE',
+        target: 'offscreen',
+      } satisfies RuntimeMessage);
+      await refreshCacheStatus();
+      elImportStatus.textContent = '已清空全部本地缓存模型';
+    } catch (err) {
+      elImportStatus.textContent = `清空失败：${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      elBtnClearAllCache.disabled = false;
+    }
   });
 
   elInputLocalModelDir.addEventListener('change', async () => {
@@ -546,22 +609,23 @@ function bindEvents(): void {
     elImportStatus.textContent = `正在导入 ${fileList.length} 个文件到 OPFS (${targetModelId})...`;
 
     try {
-      const files: Array<{ relativePath: string; data: ArrayBuffer }> = [];
+      // Stream one file at a time into OPFS to avoid OOM when importing 1.5GB+ models
+      await clearLocalModelDir(targetModelId);
+      let fileCount = 0;
+      let totalBytes = 0;
       for (const file of Array.from(fileList)) {
         const relRaw =
           (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
           file.name;
-        // Strip top-level chosen folder name so paths match repo structure (e.g. config.json, onnx/encoder_model.onnx)
         const parts = relRaw.replace(/\\/g, '/').split('/');
         const relativePath = parts.length > 1 ? parts.slice(1).join('/') : parts[0];
-        files.push({
-          relativePath,
-          data: await file.arrayBuffer(),
-        });
+        const data = await file.arrayBuffer();
+        totalBytes += await saveLocalModelFile(targetModelId, relativePath, data);
+        fileCount += 1;
+        elImportStatus.textContent = `正在导入 ${fileCount}/${fileList.length} (${formatBytes(totalBytes)})...`;
       }
 
-      const result = await saveLocalModelFiles(targetModelId, files);
-      elImportStatus.textContent = `导入成功：${result.fileCount} 个文件 (${formatBytes(result.totalBytes)}) 已存入本地 OPFS`;
+      elImportStatus.textContent = `导入成功：${fileCount} 个文件 (${formatBytes(totalBytes)}) 已存入本地 OPFS`;
       await refreshCacheStatus();
     } catch (err) {
       elImportStatus.textContent = `导入失败：${err instanceof Error ? err.message : String(err)}`;
